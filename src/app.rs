@@ -15034,6 +15034,11 @@ impl App {
     }
 
     fn check_for_updates(&mut self, manual: bool) {
+        // Yodie Land: this copy has no releases to update from, so it never
+        // checks on its own; only a check asked for by hand goes out.
+        if !manual {
+            return;
+        }
         if self.update_checking
             || (self.offline && self.update_source.is_github())
             || !matches!(
