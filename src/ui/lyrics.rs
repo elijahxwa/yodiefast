@@ -503,8 +503,9 @@ fn with_cover(app: &mut App, ui: &mut egui::Ui, rect: Rect, top: f32) {
             // The cover docks left; the lyrics take the middle that remains.
             let room = lyrics_end - below.left();
             let side = (room * 0.42)
-                .clamp(160.0, 520.0)
-                .min(below.height() - 150.0);
+                .clamp(160.0, 500.0)
+                .min(below.height() - 150.0)
+                .max(120.0);
             let column = Rect::from_min_size(
                 pos2(below.left(), below.center().y - (side + 130.0) / 2.0),
                 vec2(side, side + 130.0),
@@ -524,8 +525,9 @@ fn with_cover(app: &mut App, ui: &mut egui::Ui, rect: Rect, top: f32) {
         } else {
             // The cover and the lyrics are one group, centred in the window.
             let side = (below.width() * 0.38)
-                .clamp(200.0, 520.0)
-                .min(below.height() - 150.0);
+                .clamp(200.0, 500.0)
+                .min(below.height() - 150.0)
+                .max(120.0);
             let lyrics_width = (below.width() - side - gap).min(LYRICS_BESIDE_WIDTH);
             let left = below.center().x - (side + gap + lyrics_width) / 2.0;
             let column = Rect::from_min_size(
@@ -550,7 +552,7 @@ fn with_cover(app: &mut App, ui: &mut egui::Ui, rect: Rect, top: f32) {
         let min_side = if app.show_queue_panel { 160.0 } else { 200.0 };
         let side = (span.height() - 140.0)
             .min(span.width() * 0.5)
-            .clamp(min_side, 560.0);
+            .clamp(min_side, 500.0);
         let column = Rect::from_center_size(span.center(), vec2(side, side + 130.0));
         big_cover(app, ui, column, Align::Center);
         // Why there are no words, quietly, under the song, or that they
@@ -693,7 +695,7 @@ fn big_cover(app: &mut App, ui: &mut egui::Ui, column: Rect, _align: Align) {
 /// follows the music's punches; otherwise a calm breath while it plays.
 fn cover_pulse(app: &App, ui: &egui::Ui, now: &crate::app::NowPlaying) -> f32 {
     let ctx = ui.ctx();
-    let id = egui::Id::new("yodie-cover-pulse");
+    let id = egui::Id::unique("yodie-cover-pulse");
     let (prev, slow) = ctx
         .data(|data| data.get_temp::<(f32, f32)>(id))
         .unwrap_or((0.0, 0.0));
@@ -795,7 +797,7 @@ fn gradient_backdrop(app: &mut App, ui: &mut egui::Ui, rect: Rect) -> bool {
         let colour = colours[i % colours.len()];
         for (k, channel) in spot.iter_mut().enumerate() {
             *channel = ctx.animate_value_with_time(
-                egui::Id::new(("yodie-gradient", i, k)),
+                egui::Id::unique(("yodie-gradient", i, k)),
                 f32::from(colour[k]),
                 fade,
             );
