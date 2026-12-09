@@ -1,0 +1,48 @@
+# Yodie Land: builds a portable Windows copy of Yodiefast on every change to
+# main (or by hand from the Actions tab), ready to download from the run page.
+name: Yodiefast for Windows
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      CMAKE_GENERATOR: Ninja
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      # The repository pins its toolchain; add the target to that one too.
+      - run: rustup target add x86_64-pc-windows-msvc
+      # libprojectM (MilkDrop) reads OpenGL through GLEW on Windows.
+      - name: GLEW for libprojectM
+        run: vcpkg install glew:x64-windows-static
+      - name: MSVC environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      # Reuses compiled dependencies between runs, so later builds are faster.
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --target x86_64-pc-windows-msvc
+      - name: Package the portable copy
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force Yodiefast | Out-Null
+          Copy-Item target\x86_64-pc-windows-msvc\release\spotifast.exe Yodiefast\
+          Copy-Item README.md, LICENSE, packaging\spotifast-portable.txt Yodiefast\
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Yodiefast-windows
+          path: Yodiefast
+          if-no-files-found: error

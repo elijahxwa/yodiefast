@@ -502,10 +502,10 @@ fn with_cover(app: &mut App, ui: &mut egui::Ui, rect: Rect, top: f32) {
         if app.show_queue_panel {
             // The cover docks left; the lyrics take the middle that remains.
             let room = lyrics_end - below.left();
-            let side = (room * 0.42).min(below.height() - 90.0).clamp(160.0, 520.0);
+            let side = (room * 0.42).min(below.height() - 130.0).clamp(160.0, 520.0);
             let column = Rect::from_min_size(
-                pos2(below.left(), below.center().y - (side + 90.0) / 2.0),
-                vec2(side, side + 90.0),
+                pos2(below.left(), below.center().y - (side + 130.0) / 2.0),
+                vec2(side, side + 130.0),
             );
             big_cover(app, ui, column, Align::Min);
             let lyrics_avail = lyrics_end - column.right() - gap;
@@ -522,13 +522,13 @@ fn with_cover(app: &mut App, ui: &mut egui::Ui, rect: Rect, top: f32) {
         } else {
             // The cover and the lyrics are one group, centred in the window.
             let side = (below.width() * 0.38)
-                .min(below.height() - 90.0)
+                .min(below.height() - 130.0)
                 .clamp(200.0, 520.0);
             let lyrics_width = (below.width() - side - gap).min(LYRICS_BESIDE_WIDTH);
             let left = below.center().x - (side + gap + lyrics_width) / 2.0;
             let column = Rect::from_min_size(
-                pos2(left, below.center().y - (side + 90.0) / 2.0),
-                vec2(side, side + 90.0),
+                pos2(left, below.center().y - (side + 130.0) / 2.0),
+                vec2(side, side + 130.0),
             );
             big_cover(app, ui, column, Align::Min);
             let lyrics = Rect::from_min_max(
@@ -549,7 +549,7 @@ fn with_cover(app: &mut App, ui: &mut egui::Ui, rect: Rect, top: f32) {
         let side = (span.height() - 140.0)
             .min(span.width() * 0.5)
             .clamp(min_side, 560.0);
-        let column = Rect::from_center_size(span.center(), vec2(side, side + 90.0));
+        let column = Rect::from_center_size(span.center(), vec2(side, side + 130.0));
         big_cover(app, ui, column, Align::Center);
         // Why there are no words, quietly, under the song, or that they
         // are still being fetched.
@@ -609,15 +609,21 @@ fn with_cover(app: &mut App, ui: &mut egui::Ui, rect: Rect, top: f32) {
     }
 }
 
-/// The playing song's cover filling the top of `column`, with its title and
-/// artists beneath, aligned to its left edge or centred.
-fn big_cover(app: &mut App, ui: &mut egui::Ui, column: Rect, align: Align) {
+/// Yodie Land: the playing song's cover as a circle that pulses gently with
+/// the music, a soft ring around it, the title and artists centred beneath,
+/// and a progress bar under them. `_align` is kept for the callers' sake.
+fn big_cover(app: &mut App, ui: &mut egui::Ui, column: Rect, _align: Align) {
     let Some(now) = app.now_playing() else {
         return;
     };
-    let side = column.width();
-    let cover = Rect::from_min_size(column.min, vec2(side, side));
-    let radius = 10.0;
+    // egui rounds corners up to 255 points, so a larger circle would show
+    // flat sides: keep the cover within that, centred in its column.
+    let side = column.width().min(500.0);
+    let left = column.center().x - side / 2.0;
+    let base = Rect::from_min_size(pos2(left, column.top()), vec2(side, side));
+    let pulse = cover_pulse(app, ui, &now);
+    let cover = Rect::from_center_size(base.center(), base.size() * (1.0 + 0.025 * pulse));
+    let radius = cover.width() / 2.0;
     ui.painter().add(
         egui::epaint::Shadow {
             offset: [0, 18],
@@ -626,6 +632,14 @@ fn big_cover(app: &mut App, ui: &mut egui::Ui, column: Rect, align: Align) {
             color: Color32::from_black_alpha(140),
         }
         .as_shape(cover, radius),
+    );
+    ui.painter().circle_stroke(
+        base.center(),
+        side / 2.0 * (1.04 + 0.05 * pulse),
+        egui::Stroke::new(
+            2.0,
+            Color32::from_white_alpha((50.0 + 160.0 * pulse).min(255.0) as u8),
+        ),
     );
     widgets::playing_cover(
         ui,
@@ -637,12 +651,15 @@ fn big_cover(app: &mut App, ui: &mut egui::Ui, column: Rect, align: Align) {
         radius,
     );
     let art = now.art_url.is_some() || now.art_small.is_some();
-    cover_opens_immersive(app, ui, cover, art);
-    let words = Rect::from_min_max(pos2(column.left(), cover.bottom() + 18.0), column.max);
+    cover_opens_immersive(app, ui, base, art);
+    let words = Rect::from_min_max(
+        pos2(column.left(), base.bottom() + 22.0),
+        pos2(column.right(), column.bottom() + 40.0),
+    );
     let mut text = ui.new_child(
         UiBuilder::new()
             .max_rect(words)
-            .layout(Layout::top_down(align)),
+            .layout(Layout::top_down(Align::Center)),
     );
     text.spacing_mut().item_spacing.y = 4.0;
     text.add(
@@ -661,6 +678,160 @@ fn big_cover(app: &mut App, ui: &mut egui::Ui, column: Rect, align: Align) {
         )
         .truncate(),
     );
+    let bar_top = text.min_rect().bottom() + 14.0;
+    progress_bar(app, ui, &now, Rect::from_min_size(pos2(left, bar_top), vec2(side, 4.0)));
+}
+
+/// How strongly the cover pulses now, from 0 to 1. With the sound to hand it
+/// follows the music's punches; otherwise a calm breath while it plays.
+fn cover_pulse(app: &App, ui: &egui::Ui, now: &crate::app::NowPlaying) -> f32 {
+    let ctx = ui.ctx();
+    let id = egui::Id::new("yodie-cover-pulse");
+    let (prev, slow) = ctx
+        .data(|data| data.get_temp::<(f32, f32)>(id))
+        .unwrap_or((0.0, 0.05));
+    let mut slow = slow;
+    let target = if app.visualizer_sounding(Some(now)) {
+        let samples = app.winamp.tap.window(1024, app.visualizer_lag());
+        let energy = samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32;
+        let rms = energy.sqrt();
+        slow += (rms - slow) * 0.03;
+        ((rms / slow.max(0.005) - 0.85) * 1.4).clamp(0.0, 1.0)
+    } else if now.playing {
+        let t = ctx.input(|input| input.time) as f32;
+        0.35 * (0.5 + 0.5 * (t * std::f32::consts::TAU / 1.6).sin())
+    } else {
+        0.0
+    };
+    // Quick to swell, slow to settle, so it reads as a pulse, not a flicker.
+    let rate = if target > prev { 0.45 } else { 0.08 };
+    let level = prev + (target - prev) * rate;
+    ctx.data_mut(|data| data.insert_temp(id, (level, slow)));
+    if now.playing || level > 0.01 {
+        ctx.request_repaint();
+    }
+    level
+}
+
+/// A slim progress bar with the times beneath; a click jumps there.
+fn progress_bar(app: &mut App, ui: &mut egui::Ui, now: &crate::app::NowPlaying, bar: Rect) {
+    let duration = now.duration_ms;
+    let position = match app.seek_preview {
+        Some(fraction) => (fraction * duration as f32) as u32,
+        None => now.position_ms,
+    };
+    let fraction = if duration > 0 {
+        (position as f32 / duration as f32).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let painter = ui.painter();
+    painter.rect_filled(bar, 2.0, Color32::from_white_alpha(60));
+    let done = Rect::from_min_size(bar.min, vec2(bar.width() * fraction, bar.height()));
+    painter.rect_filled(done, 2.0, Color32::WHITE);
+    painter.circle_filled(pos2(done.right(), bar.center().y), 5.0, Color32::WHITE);
+    for (text, at, align) in [
+        (
+            crate::util::format_duration_ms(position),
+            bar.left_bottom(),
+            egui::Align2::LEFT_TOP,
+        ),
+        (
+            crate::util::format_duration_ms(duration),
+            bar.right_bottom(),
+            egui::Align2::RIGHT_TOP,
+        ),
+    ] {
+        painter.text(
+            at + vec2(0.0, 8.0),
+            align,
+            text,
+            theme::regular(12.0),
+            Color32::from_gray(210),
+        );
+    }
+    let hit = bar.expand2(vec2(0.0, 8.0));
+    let response = ui
+        .interact(hit, ui.scope_id().with("yodie-progress"), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if response.clicked()
+        && duration > 0
+        && let Some(pointer) = response.interact_pointer_pos()
+    {
+        let at = ((pointer.x - bar.left()) / bar.width()).clamp(0.0, 1.0);
+        app.actions.push(Action::Seek((at * duration as f32) as u32));
+    }
+}
+
+/// Yodie Land: a slowly drifting gradient of the playing cover's colours,
+/// darker towards the bottom so the words always read. `false` when the
+/// cover's colours aren't known yet.
+fn gradient_backdrop(app: &mut App, ui: &mut egui::Ui, rect: Rect) -> bool {
+    let Some(colours) = app
+        .lyrics_gradient_palette()
+        .filter(|colours| !colours.is_empty())
+    else {
+        return false;
+    };
+    let ctx = ui.ctx().clone();
+    let fade = crate::motion::seconds(&ctx, 1.2);
+    // Four soft spots of colour; a cover with fewer colours repeats them.
+    let mut spots = [[0.0f32; 3]; 4];
+    for (i, spot) in spots.iter_mut().enumerate() {
+        let colour = colours[i % colours.len()];
+        for (k, channel) in spot.iter_mut().enumerate() {
+            *channel = ctx.animate_value_with_time(
+                egui::Id::new(("yodie-gradient", i, k)),
+                f32::from(colour[k]),
+                fade,
+            );
+        }
+    }
+    let t = ctx.input(|input| input.time) as f32;
+    let centres = [
+        (0.22 + 0.10 * (t * 0.07).sin(), 0.28 + 0.08 * (t * 0.05).cos()),
+        (0.78 + 0.08 * (t * 0.06).cos(), 0.25 + 0.10 * (t * 0.04).sin()),
+        (0.72 + 0.10 * (t * 0.05).sin(), 0.78 + 0.07 * (t * 0.06).cos()),
+        (0.25 + 0.09 * (t * 0.04).cos(), 0.75 + 0.09 * (t * 0.07).sin()),
+    ];
+    const COLS: u32 = 32;
+    const ROWS: u32 = 18;
+    let mut mesh = egui::Mesh::default();
+    for row in 0..=ROWS {
+        for col in 0..=COLS {
+            let u = col as f32 / COLS as f32;
+            let v = row as f32 / ROWS as f32;
+            let mut sum = [0.0f32; 3];
+            let mut weights = 0.0;
+            for (spot, (cx, cy)) in spots.iter().zip(centres) {
+                let distance = (u - cx).powi(2) * 1.4 + (v - cy).powi(2);
+                let weight = (-distance * 5.0).exp() + 0.02;
+                for k in 0..3 {
+                    sum[k] += spot[k] * weight;
+                }
+                weights += weight;
+            }
+            let shade = 0.62 - 0.24 * v;
+            let channel = |k: usize| (sum[k] / weights * shade).clamp(0.0, 255.0) as u8;
+            mesh.colored_vertex(
+                pos2(
+                    rect.left() + u * rect.width(),
+                    rect.top() + v * rect.height(),
+                ),
+                Color32::from_rgb(channel(0), channel(1), channel(2)),
+            );
+        }
+    }
+    for row in 0..ROWS {
+        for col in 0..COLS {
+            let i = row * (COLS + 1) + col;
+            mesh.add_triangle(i, i + 1, i + COLS + 1);
+            mesh.add_triangle(i + 1, i + COLS + 2, i + COLS + 1);
+        }
+    }
+    ui.painter().with_clip_rect(rect).add(egui::Shape::mesh(mesh));
+    ctx.request_repaint_after(std::time::Duration::from_millis(33));
+    true
 }
 
 fn fullscreen_content_width(viewport_width: f32) -> f32 {
@@ -786,6 +957,9 @@ fn background(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
     theme::apply_local(ui, &theme::Palette::dark());
     #[cfg(feature = "milkdrop")]
     if milkdrop_backdrop(app, ui, rect) {
+        return;
+    }
+    if gradient_backdrop(app, ui, rect) {
         return;
     }
     let art = app

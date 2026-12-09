@@ -2832,6 +2832,15 @@ impl App {
         self.art_palettes.get(&url).map(Vec::as_slice)
     }
 
+    /// Yodie Land: the playing cover's colours for the full-screen lyrics
+    /// gradient, whether or not pages take their colour from the art.
+    pub fn lyrics_gradient_palette(&mut self) -> Option<Vec<[u8; 3]>> {
+        let now = self.now_playing()?;
+        let url = now.art_small.or(now.art_url)?;
+        let _ = self.tint_for(Some(&url));
+        self.art_palettes.get(&url).cloned()
+    }
+
     pub fn tint_for(&mut self, url: Option<&str>) -> Option<Color32> {
         let url = url?;
         if let Some(color) = self.accents.get(url) {
