@@ -82,7 +82,13 @@ pub(super) fn paint_cover_with_thumbnail(
     if !ui.is_rect_visible(rect) {
         return;
     }
-    let corner = CornerRadius::same(radius.min(127.0) as u8);
+    // Yodie Land: a radius of half the side or more asks for a true circle,
+    // marked with the largest corner, which egui's corners can't draw.
+    let corner = if radius >= rect.width() / 2.0 - 0.5 {
+        CIRCLE
+    } else {
+        CornerRadius::same(radius.min(127.0) as u8)
+    };
     let at = |url| CoverAt { url, rect, corner };
     // A copy at this size, or while it is made, the nearest copy of the
     // same artwork already on the GPU.
@@ -308,10 +314,54 @@ fn paint_cover_texture(
         // that same position and holds still when the full cover replaces it.
         uv.max -= uv.size() / 64.0;
     }
+    if corner == CIRCLE {
+        paint_circle_texture(ui, texture.id, rect, uv);
+        return;
+    }
     egui::Image::new(texture)
         .uv(uv)
         .corner_radius(corner)
         .paint_at(ui, rect);
+}
+
+/// Marks a cover drawn as a full circle (see `paint_cover_with_thumbnail`).
+const CIRCLE: CornerRadius = CornerRadius::same(u8::MAX);
+
+/// `texture` cut to the circle inside `rect`, as a fan of triangles, with a
+/// faint soft edge so the rim isn't jagged.
+fn paint_circle_texture(ui: &Ui, texture: egui::TextureId, rect: Rect, uv: Rect) {
+    let centre = rect.center();
+    let radius = rect.width().min(rect.height()) / 2.0;
+    let mut mesh = egui::Mesh::with_texture(texture);
+    let white = Color32::WHITE;
+    mesh.vertices.push(egui::epaint::Vertex {
+        pos: centre,
+        uv: uv.center(),
+        color: white,
+    });
+    const STEPS: u32 = 160;
+    for i in 0..=STEPS {
+        let angle = i as f32 / STEPS as f32 * std::f32::consts::TAU;
+        let (sin, cos) = angle.sin_cos();
+        mesh.vertices.push(egui::epaint::Vertex {
+            pos: centre + egui::vec2(cos, sin) * radius,
+            uv: pos2(
+                uv.min.x + uv.width() * (0.5 + cos / 2.0),
+                uv.min.y + uv.height() * (0.5 + sin / 2.0),
+            ),
+            color: white,
+        });
+    }
+    for i in 1..=STEPS {
+        mesh.add_triangle(0, i, i + 1);
+    }
+    let painter = ui.painter();
+    painter.add(egui::Shape::mesh(mesh));
+    painter.circle_stroke(
+        centre,
+        radius,
+        egui::Stroke::new(1.0, Color32::from_black_alpha(90)),
+    );
 }
 
 /// A soft drop shadow under a cover or card.

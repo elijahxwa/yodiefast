@@ -792,9 +792,17 @@ fn gradient_backdrop(app: &mut App, ui: &mut egui::Ui, rect: Rect) -> bool {
     let ctx = ui.ctx().clone();
     let fade = crate::motion::seconds(&ctx, 1.2);
     // Four soft spots of colour; a cover with fewer colours repeats them.
+    // Every colour at the same felt brightness: dark covers still glow, and
+    // light ones stay deep enough for white words.
+    let even = |[r, g, b]: [u8; 3]| -> [u8; 3] {
+        let [r, g, b] = [r, g, b].map(f32::from);
+        let felt = (0.2126 * r + 0.7152 * g + 0.0722 * b).max(4.0);
+        let scale = 72.0 / felt;
+        [r, g, b].map(|channel| (channel * scale).min(255.0) as u8)
+    };
     let mut spots = [[0.0f32; 3]; 4];
     for (i, spot) in spots.iter_mut().enumerate() {
-        let colour = colours[i % colours.len()];
+        let colour = even(colours[i % colours.len()]);
         for (k, channel) in spot.iter_mut().enumerate() {
             *channel = ctx.animate_value_with_time(
                 egui::Id::unique(("yodie-gradient", i, k)),
@@ -839,7 +847,7 @@ fn gradient_backdrop(app: &mut App, ui: &mut egui::Ui, rect: Rect) -> bool {
                 }
                 weights += weight;
             }
-            let shade = 0.42 - 0.20 * v;
+            let shade = 1.0 - 0.35 * v;
             let channel = |k: usize| (sum[k] / weights * shade).clamp(0.0, 255.0) as u8;
             mesh.colored_vertex(
                 pos2(
