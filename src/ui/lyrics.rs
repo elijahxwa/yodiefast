@@ -502,7 +502,9 @@ fn with_cover(app: &mut App, ui: &mut egui::Ui, rect: Rect, top: f32) {
         if app.show_queue_panel {
             // The cover docks left; the lyrics take the middle that remains.
             let room = lyrics_end - below.left();
-            let side = (room * 0.42).min(below.height() - 130.0).clamp(160.0, 520.0);
+            let side = (room * 0.42)
+                .clamp(160.0, 520.0)
+                .min(below.height() - 150.0);
             let column = Rect::from_min_size(
                 pos2(below.left(), below.center().y - (side + 130.0) / 2.0),
                 vec2(side, side + 130.0),
@@ -522,8 +524,8 @@ fn with_cover(app: &mut App, ui: &mut egui::Ui, rect: Rect, top: f32) {
         } else {
             // The cover and the lyrics are one group, centred in the window.
             let side = (below.width() * 0.38)
-                .min(below.height() - 130.0)
-                .clamp(200.0, 520.0);
+                .clamp(200.0, 520.0)
+                .min(below.height() - 150.0);
             let lyrics_width = (below.width() - side - gap).min(LYRICS_BESIDE_WIDTH);
             let left = below.center().x - (side + gap + lyrics_width) / 2.0;
             let column = Rect::from_min_size(
@@ -623,7 +625,7 @@ fn big_cover(app: &mut App, ui: &mut egui::Ui, column: Rect, _align: Align) {
     let base = Rect::from_min_size(pos2(left, column.top()), vec2(side, side));
     let pulse = cover_pulse(app, ui, &now);
     let cover = Rect::from_center_size(base.center(), base.size() * (1.0 + 0.025 * pulse));
-    let radius = cover.width() / 2.0;
+    let radius = (cover.width() / 2.0).min(255.0);
     ui.painter().add(
         egui::epaint::Shadow {
             offset: [0, 18],
@@ -679,7 +681,12 @@ fn big_cover(app: &mut App, ui: &mut egui::Ui, column: Rect, _align: Align) {
         .truncate(),
     );
     let bar_top = text.min_rect().bottom() + 14.0;
-    progress_bar(app, ui, &now, Rect::from_min_size(pos2(left, bar_top), vec2(side, 4.0)));
+    progress_bar(
+        app,
+        ui,
+        &now,
+        Rect::from_min_size(pos2(left, bar_top), vec2(side, 4.0)),
+    );
 }
 
 /// How strongly the cover pulses now, from 0 to 1. With the sound to hand it
@@ -689,18 +696,24 @@ fn cover_pulse(app: &App, ui: &egui::Ui, now: &crate::app::NowPlaying) -> f32 {
     let id = egui::Id::new("yodie-cover-pulse");
     let (prev, slow) = ctx
         .data(|data| data.get_temp::<(f32, f32)>(id))
-        .unwrap_or((0.0, 0.05));
+        .unwrap_or((0.0, 0.0));
     let mut slow = slow;
     let target = if app.visualizer_sounding(Some(now)) {
         let samples = app.winamp.tap.window(1024, app.visualizer_lag());
         let energy = samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32;
         let rms = energy.sqrt();
+        // After silence (a pause, a new song) start from what is heard now,
+        // so the first beat doesn't look huge.
+        if slow < 0.005 {
+            slow = rms;
+        }
         slow += (rms - slow) * 0.03;
         ((rms / slow.max(0.005) - 0.85) * 1.4).clamp(0.0, 1.0)
     } else if now.playing {
         let t = ctx.input(|input| input.time) as f32;
         0.35 * (0.5 + 0.5 * (t * std::f32::consts::TAU / 1.6).sin())
     } else {
+        slow = 0.0;
         0.0
     };
     // Quick to swell, slow to settle, so it reads as a pulse, not a flicker.
@@ -708,7 +721,7 @@ fn cover_pulse(app: &App, ui: &egui::Ui, now: &crate::app::NowPlaying) -> f32 {
     let level = prev + (target - prev) * rate;
     ctx.data_mut(|data| data.insert_temp(id, (level, slow)));
     if now.playing || level > 0.01 {
-        ctx.request_repaint();
+        ctx.request_repaint_after(std::time::Duration::from_millis(16));
     }
     level
 }
@@ -759,7 +772,8 @@ fn progress_bar(app: &mut App, ui: &mut egui::Ui, now: &crate::app::NowPlaying, 
         && let Some(pointer) = response.interact_pointer_pos()
     {
         let at = ((pointer.x - bar.left()) / bar.width()).clamp(0.0, 1.0);
-        app.actions.push(Action::Seek((at * duration as f32) as u32));
+        app.actions
+            .push(Action::Seek((at * duration as f32) as u32));
     }
 }
 
@@ -789,10 +803,22 @@ fn gradient_backdrop(app: &mut App, ui: &mut egui::Ui, rect: Rect) -> bool {
     }
     let t = ctx.input(|input| input.time) as f32;
     let centres = [
-        (0.22 + 0.10 * (t * 0.07).sin(), 0.28 + 0.08 * (t * 0.05).cos()),
-        (0.78 + 0.08 * (t * 0.06).cos(), 0.25 + 0.10 * (t * 0.04).sin()),
-        (0.72 + 0.10 * (t * 0.05).sin(), 0.78 + 0.07 * (t * 0.06).cos()),
-        (0.25 + 0.09 * (t * 0.04).cos(), 0.75 + 0.09 * (t * 0.07).sin()),
+        (
+            0.22 + 0.10 * (t * 0.07).sin(),
+            0.28 + 0.08 * (t * 0.05).cos(),
+        ),
+        (
+            0.78 + 0.08 * (t * 0.06).cos(),
+            0.25 + 0.10 * (t * 0.04).sin(),
+        ),
+        (
+            0.72 + 0.10 * (t * 0.05).sin(),
+            0.78 + 0.07 * (t * 0.06).cos(),
+        ),
+        (
+            0.25 + 0.09 * (t * 0.04).cos(),
+            0.75 + 0.09 * (t * 0.07).sin(),
+        ),
     ];
     const COLS: u32 = 32;
     const ROWS: u32 = 18;
@@ -811,7 +837,7 @@ fn gradient_backdrop(app: &mut App, ui: &mut egui::Ui, rect: Rect) -> bool {
                 }
                 weights += weight;
             }
-            let shade = 0.62 - 0.24 * v;
+            let shade = 0.42 - 0.20 * v;
             let channel = |k: usize| (sum[k] / weights * shade).clamp(0.0, 255.0) as u8;
             mesh.colored_vertex(
                 pos2(
@@ -829,8 +855,13 @@ fn gradient_backdrop(app: &mut App, ui: &mut egui::Ui, rect: Rect) -> bool {
             mesh.add_triangle(i + 1, i + COLS + 2, i + COLS + 1);
         }
     }
-    ui.painter().with_clip_rect(rect).add(egui::Shape::mesh(mesh));
-    ctx.request_repaint_after(std::time::Duration::from_millis(33));
+    ui.painter()
+        .with_clip_rect(rect)
+        .add(egui::Shape::mesh(mesh));
+    // Drift only while music plays; a paused view stays still and costs nothing.
+    if app.now_playing().is_some_and(|now| now.playing) {
+        ctx.request_repaint_after(std::time::Duration::from_millis(33));
+    }
     true
 }
 
