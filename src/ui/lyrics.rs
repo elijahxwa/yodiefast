@@ -795,10 +795,17 @@ fn gradient_backdrop(app: &mut App, ui: &mut egui::Ui, rect: Rect) -> bool {
     // Every colour at the same felt brightness: dark covers still glow, and
     // light ones stay deep enough for white words.
     let even = |[r, g, b]: [u8; 3]| -> [u8; 3] {
-        let [r, g, b] = [r, g, b].map(f32::from);
-        let felt = (0.2126 * r + 0.7152 * g + 0.0722 * b).max(4.0);
-        let scale = 72.0 / felt;
-        [r, g, b].map(|channel| (channel * scale).min(255.0) as u8)
+        const FELT: f32 = 72.0;
+        let channels = [r, g, b].map(f32::from);
+        let felt = 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+        if felt > FELT {
+            // Too light: darken, keeping the hue.
+            channels.map(|channel| (channel * FELT / felt) as u8)
+        } else {
+            // Too dark: lift towards white just enough, with no clipping.
+            let lift = (FELT - felt) / (255.0 - felt);
+            channels.map(|channel| (channel + (255.0 - channel) * lift) as u8)
+        }
     };
     let mut spots = [[0.0f32; 3]; 4];
     for (i, spot) in spots.iter_mut().enumerate() {

@@ -328,7 +328,7 @@ fn paint_cover_texture(
 const CIRCLE: CornerRadius = CornerRadius::same(u8::MAX);
 
 /// `texture` cut to the circle inside `rect`, as a fan of triangles, with a
-/// faint soft edge so the rim isn't jagged.
+/// hairline dark outline that hides the rim's steps.
 fn paint_circle_texture(ui: &Ui, texture: egui::TextureId, rect: Rect, uv: Rect) {
     let centre = rect.center();
     let radius = rect.width().min(rect.height()) / 2.0;
@@ -343,11 +343,12 @@ fn paint_circle_texture(ui: &Ui, texture: egui::TextureId, rect: Rect, uv: Rect)
     for i in 0..=STEPS {
         let angle = i as f32 / STEPS as f32 * std::f32::consts::TAU;
         let (sin, cos) = angle.sin_cos();
+        let pos = centre + egui::vec2(cos, sin) * radius;
         mesh.vertices.push(egui::epaint::Vertex {
-            pos: centre + egui::vec2(cos, sin) * radius,
+            pos,
             uv: pos2(
-                uv.min.x + uv.width() * (0.5 + cos / 2.0),
-                uv.min.y + uv.height() * (0.5 + sin / 2.0),
+                uv.min.x + uv.width() * (pos.x - rect.left()) / rect.width(),
+                uv.min.y + uv.height() * (pos.y - rect.top()) / rect.height(),
             ),
             color: white,
         });
