@@ -563,7 +563,7 @@ pub(crate) fn run() -> eframe::Result<()> {
     if load_themes {
         // Yodie Land: a fresh copy, such as a friend's, gets the theme too.
         if guarded {
-            crate::ui::yodie::install_theme(&app.dirs.config.join("themes"));
+            spotifast::ui::yodie::install_theme(&app.dirs.config.join("themes"));
         }
         app.load_custom_themes(&waker);
     }
