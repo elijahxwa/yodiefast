@@ -13,3 +13,10 @@ docs/.bundle/
 /.cache/
 
 /dist/
+
+# Yodie Land: local build output.
+target-build.log
+
+# Yodie Land: private notes for Claude, kept on this PC only.
+CLAUDE.md
+HANDOFF.md
