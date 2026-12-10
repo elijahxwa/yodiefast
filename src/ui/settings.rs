@@ -1206,6 +1206,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let show_custom_titlebar = cfg!(target_os = "linux") || app.windows_controls_visible();
     let player_bar_vis = gettext(locale, "Player bar visualizer");
     let player_bar_vis_click = gettext(locale, "Click player bar to change visualizer");
+    // Yodie Land: the switch for word-by-word lyrics.
+    let word_by_word = gettext(locale, "Word-by-word lyrics");
     // Follow system's own light and dark palettes. Omarchy's palette already
     // follows the desktop, so they are offered only without it.
     let show_pair = app.settings.custom_theme.is_none()
@@ -1321,6 +1323,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         ),
         pair_row(fastframe_theme::Base::Light),
         pair_row(fastframe_theme::Base::Dark),
+        RowText::new(
+            word_by_word.clone(),
+            gettext(
+                locale,
+                "Fill the sung lyric line in, word by word, as it is sung. Uses the lyrics' own word timing when they have it, and a smooth guess otherwise.",
+            ),
+        ),
     ];
     for index in [8, 9, 10] {
         appearance_rows[index].available &= visualizers;
@@ -1550,6 +1559,25 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         app.settings.visualizer_fps,
                     ) {
                         app.settings.visualizer_fps = rate;
+                        changed = true;
+                    }
+                },
+            );
+            filtered_row(
+                ui,
+                &palette,
+                &needle,
+                &appearance,
+                &appearance_rows[13],
+                |ui| {
+                    if widgets::switch(
+                        ui,
+                        &palette,
+                        &word_by_word,
+                        &mut app.settings.word_by_word_lyrics,
+                    )
+                    .changed()
+                    {
                         changed = true;
                     }
                 },

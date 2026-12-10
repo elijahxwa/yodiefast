@@ -209,9 +209,48 @@ pub fn open_spotify_url(uri: &str) -> Option<String> {
     Some(format!("https://open.spotify.com/{kind}/{id}"))
 }
 
+/// Yodie Land: Yodiefast's own icon, the green leaf with sound waves on a
+/// black circle, at `size` pixels square, as straight RGBA. Empty if the
+/// picture cannot be read, which its test rules out.
+pub fn yodie_icon_rgba(size: usize) -> Vec<u8> {
+    const ICON: &[u8] = include_bytes!("../assets/yodie/app-icon.png");
+    let Ok(image) = image::load_from_memory(ICON) else {
+        return Vec::new();
+    };
+    let side = size.max(1) as u32;
+    image::imageops::resize(
+        &image.to_rgba8(),
+        side,
+        side,
+        image::imageops::FilterType::Lanczos3,
+    )
+    .into_raw()
+}
+
+/// Yodie Land: the leaf and its waves alone, black on transparent, for a
+/// white or black tray icon: the shape a solid circle would lose.
+pub fn yodie_tray_template_rgba(size: usize) -> Vec<u8> {
+    let mut rgba = yodie_icon_rgba(size);
+    for pixel in rgba.as_chunks_mut::<4>().0 {
+        // How green it is: the leaf, softened at its edges, and nothing of
+        // the black circle around it.
+        let green = (i32::from(pixel[1]) - i32::from(pixel[0]).max(i32::from(pixel[2])))
+            .clamp(0, 80) as f32
+            / 80.0;
+        pixel[3] = (f32::from(pixel[3]) * green).round() as u8;
+        pixel[0] = 0;
+        pixel[1] = 0;
+        pixel[2] = 0;
+    }
+    rgba
+}
+
 /// The menu-bar shape for macOS: the circle with the play triangle punched
 /// out. macOS template images use only the alpha channel and paint the
 /// shape themselves, black in a light menu bar and white in a dark one.
+// Yodie Land: the tray wears `yodie_tray_template_rgba` instead; this
+// stays, unused, to keep merges from upstream simple.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn tray_template_rgba(size: usize) -> Vec<u8> {
     let mut rgba = mark_rgba(size, false);
     for pixel in rgba.as_chunks_mut::<4>().0 {
@@ -450,6 +489,24 @@ mod tests {
             rgba[index + 2],
             rgba[index + 3],
         ]
+    }
+
+    /// Yodie Land: the tray's icon decodes at tray sizes, a round disc with
+    /// clear corners, and its plain shape keeps only the leaf.
+    #[test]
+    fn the_yodie_icon_draws_at_tray_sizes() {
+        for size in [16, 32, 64] {
+            let icon = yodie_icon_rgba(size);
+            assert_eq!(icon.len(), size * size * 4);
+            assert_eq!(pixel(&icon, size, 0, 0)[3], 0, "corner at {size}");
+            assert!(pixel(&icon, size, size / 2, size - size / 8)[3] > 200);
+            let shape = yodie_tray_template_rgba(size);
+            assert_eq!(pixel(&shape, size, 1, size / 2)[3], 0, "rim at {size}");
+            assert!(
+                shape.as_chunks::<4>().0.iter().any(|p| p[3] > 200),
+                "leaf at {size}"
+            );
+        }
     }
 
     /// The icon wears the polished disc at every size, and the tray

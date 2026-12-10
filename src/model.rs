@@ -127,6 +127,9 @@ pub enum Page {
     Radio(String),
     Queue,
     Settings,
+    /// Yodie Land: every song in the local files folder, in or out of a
+    /// playlist.
+    LocalFiles,
 }
 
 impl Page {
@@ -148,6 +151,7 @@ impl Page {
             Page::Radio(seed) => format!("radio:{seed}"),
             Page::Queue => "queue".into(),
             Page::Settings => "settings".into(),
+            Page::LocalFiles => "local-files".into(),
         }
     }
 
@@ -164,6 +168,7 @@ impl Page {
             "episodes" => Page::Episodes,
             "queue" => Page::Queue,
             "settings" => Page::Settings,
+            "local-files" => Page::LocalFiles,
             other => {
                 let (kind, id) = other.split_once(':')?;
                 match kind {
@@ -1469,6 +1474,9 @@ pub enum Action {
     /// Stop playing local files.
     ForgetLocalFilesFolder,
     OpenLocalFilesFolder,
+    /// Yodie Land: read the local files folder again for songs added or
+    /// removed since. The player reads it only as it starts, so it restarts.
+    RescanLocalFiles,
     /// Pick a different skin each time the mini player opens.
     SetRandomSkin(bool),
     /// Cycle bars, scope, and off.

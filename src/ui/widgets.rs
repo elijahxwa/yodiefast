@@ -3306,6 +3306,24 @@ pub fn thin_slider_at(
     rect: Rect,
     wheel_step: Option<f32>,
 ) -> SliderEvent {
+    thin_slider_with_handle(ui, palette, id, label, value, rect, wheel_step, true).0
+}
+
+/// Yodie Land: a [`thin_slider_at`] that draws its round handle only when
+/// `round_handle` is set, so the caller can paint a handle of its own, and
+/// also returns whether the slider is touched (hovered, focused or dragged),
+/// for that handle to light up.
+#[allow(clippy::too_many_arguments)]
+pub fn thin_slider_with_handle(
+    ui: &Ui,
+    palette: &Palette,
+    id: egui::Id,
+    label: &str,
+    value: f32,
+    rect: Rect,
+    wheel_step: Option<f32>,
+    round_handle: bool,
+) -> (SliderEvent, bool) {
     let response = ui.interact(rect, id, Sense::click_and_drag());
     let dragging_value = ui.data(|data| data.get_temp::<f32>(id));
     let pointer_value = response
@@ -3410,12 +3428,18 @@ pub fn thin_slider_at(
         );
         let fill = if active { palette.accent } else { palette.text };
         ui.painter().rect_filled(filled, 2.0, fill);
-        if active {
+        // Yodie Land: callers with a handle of their own skip the round one.
+        if active && round_handle {
             ui.painter()
                 .circle_filled(pos2(filled.right(), bar.center().y), 6.0, palette.text);
         }
     }
-    event
+    // Yodie Land: whether to light that handle.
+    let touched = response.hovered()
+        || response.has_focus()
+        || response.dragged()
+        || dragging_value.is_some();
+    (event, touched)
 }
 
 /// A tab-like chip row: returns the newly selected index, if any.

@@ -1024,6 +1024,13 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
     let palette = app.palette;
     let page = app.page().clone();
     let locale = app.locale;
+    // Yodie Land: the logo above the navigation; a click goes Home.
+    if super::yodie::active(app) {
+        if super::yodie::sidebar_logo(ui, &gettext(locale, "Home")).clicked() {
+            app.actions.push(Action::Open(Page::Home));
+        }
+        ui.add_space(6.0);
+    }
     ui.add_space(4.0);
     if nav_row(
         ui,
@@ -1046,6 +1053,19 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
     .clicked()
     {
         app.actions.push(Action::FocusSearch);
+    }
+    // Yodie Land: the songs in the local files folder, once there is one.
+    if app.settings.local_files_folder().is_some()
+        && nav_row(
+            ui,
+            &palette,
+            Icon::Music,
+            &gettext(locale, "Local files"),
+            page == Page::LocalFiles,
+        )
+        .clicked()
+    {
+        app.actions.push(Action::Open(Page::LocalFiles));
     }
     ui.add_space(10.0);
     ui.painter().hline(

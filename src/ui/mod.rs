@@ -28,6 +28,8 @@ pub mod topbar;
 mod update;
 pub mod widgets;
 pub mod winamp;
+// Yodie Land: the look that comes with the Yodie Land colour theme.
+pub mod yodie;
 
 use egui::{Align2, Color32, Context, CornerRadius, Frame, Id, Margin, Rect, Stroke, vec2};
 
@@ -324,7 +326,7 @@ fn central(app: &mut App, ui: &mut egui::Ui) {
             let page = app.page().clone();
             let overview = matches!(
                 page,
-                Page::Home | Page::Search | Page::Settings | Page::Queue
+                Page::Home | Page::Search | Page::Settings | Page::Queue | Page::LocalFiles
             );
             // The wash belongs to the page's hero, so it scrolls away with
             // it. The page's offset is known once it has been laid out, so
@@ -340,6 +342,10 @@ fn central(app: &mut App, ui: &mut egui::Ui) {
             // otherwise leaves an unrelated color band behind the search bar.
             if !countdown && let Some((top, bottom)) = header_wash(&palette, overview, tint) {
                 widgets::paint_vertical_gradient(ui, header_rect(rect, scrolled), top, bottom);
+            }
+            // Yodie Land: web, spider and stars behind the page.
+            if yodie::active(app) {
+                yodie::backdrop(ui, rect);
             }
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
             // egui fades a scrolled page's edge into the panel's plain
@@ -394,6 +400,7 @@ fn central(app: &mut App, ui: &mut egui::Ui) {
                                 Page::Radio(seed) => radio::radio(app, ui, &seed),
                                 Page::Queue => queue::page(app, ui),
                                 Page::Settings => settings::show(app, ui),
+                                Page::LocalFiles => collection::local_files(app, ui),
                             }
                         });
                     if app.dialog.is_none() && !app.show_devices {

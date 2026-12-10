@@ -879,6 +879,9 @@ pub struct App {
         std::path::PathBuf,
         std::sync::Arc<HashMap<String, std::path::PathBuf>>,
     )>,
+    /// Yodie Land: counts the scans of the local files folder and the
+    /// folder changes, so caches can tell one scan from the next.
+    pub local_files_revision: u64,
     /// Requested shuffle mode, applied to every context until changed.
     shuffle_wanted: bool,
     /// The repeat mode saved by the last run, which the first local load
@@ -1195,9 +1198,12 @@ fn tray_config() -> fastframe_tray::Config {
     fastframe_tray::Config {
         id: "spotifast",
         title: "Spotifast".into(),
-        icon: util::app_icon_rgba,
-        template_icon: Some(util::tray_template_rgba),
-        themed_icon: true,
+        // Yodie Land: the tray wears Yodiefast's icon. It differs from the
+        // installed app icon a Linux panel would look up by name, so the
+        // pixels are given instead.
+        icon: util::yodie_icon_rgba,
+        template_icon: Some(util::yodie_tray_template_rgba),
+        themed_icon: false,
         menu: vec![
             MenuItem::action(TRAY_SHOW, "Show or hide Spotifast"),
             MenuItem::action(TRAY_MAIN_WINDOW, "Open main window"),
@@ -1583,6 +1589,7 @@ impl App {
             intent_track: None,
             played_row: None,
             local_files: None,
+            local_files_revision: 0,
             shuffle_wanted: session.shuffle_on,
             repeat_wanted: RepeatMode::from_api(&session.repeat),
             shuffle_set_at: None,
@@ -3131,6 +3138,7 @@ impl App {
                     // A scan of a folder since replaced says nothing now.
                     if self.settings.local_files_folder().as_ref() == Some(&folder) {
                         self.local_files = Some((folder, uris));
+                        self.local_files_revision += 1;
                     }
                 }
                 Event::PlaylistCoverChosen {
@@ -3991,6 +3999,8 @@ impl App {
                 }
             }
             Page::Settings => {}
+            // Yodie Land: the folder is read at start and on Rescan.
+            Page::LocalFiles => {}
         }
     }
 
@@ -4105,7 +4115,9 @@ impl App {
                 || match page {
                     Page::Playlist(id) => self.playlist_pages.contains_key(id),
                     Page::Album(id) => self.album_pages.contains_key(id),
-                    Page::LikedSongs | Page::TopSongs | Page::NewReleases => true,
+                    Page::LikedSongs | Page::TopSongs | Page::NewReleases | Page::LocalFiles => {
+                        true
+                    }
                     _ => false,
                 }
         });
@@ -7001,6 +7013,7 @@ impl App {
                 }
             }
             Page::Settings => self.refresh_autostart(),
+            Page::LocalFiles => {}
         }
     }
 
@@ -12774,6 +12787,7 @@ impl App {
             .as_ref()
             .map(|folder| folder.to_string_lossy().into_owned());
         self.local_files = None;
+        self.local_files_revision += 1;
         if let Some(folder) = folder {
             self.backend.send(Command::ScanLocalFiles(folder));
         }
@@ -14850,6 +14864,12 @@ impl App {
             Action::OpenLocalFilesFolder => {
                 if let Some(folder) = self.settings.local_files_folder() {
                     self.open_folder(folder);
+                }
+            }
+            // Yodie Land: the same folder, scanned afresh.
+            Action::RescanLocalFiles => {
+                if let Some(folder) = self.settings.local_files_folder() {
+                    self.set_local_files_folder(Some(folder));
                 }
             }
             Action::ToggleWinampMilkdrop => {
@@ -17395,6 +17415,7 @@ mod tests {
                     .map(|i| crate::lyrics::Line {
                         at_ms: Some(i * 5000),
                         text: format!("Autoscroll lyric line {i}"),
+                        words: Vec::new(),
                     })
                     .collect(),
                 synced: true,

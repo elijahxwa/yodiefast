@@ -48,10 +48,11 @@ fn main() {
     fastframe_i18n::build::compile_catalogs("assets/i18n");
     #[cfg(windows)]
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-        println!("cargo:rerun-if-changed=packaging/windows/spotifast.ico");
+        // Yodie Land: the exe wears Yodiefast's own icon.
+        println!("cargo:rerun-if-changed=assets/yodie/yodiefast.ico");
         let mut resource = winresource::WindowsResource::new();
         resource
-            .set_icon("packaging/windows/spotifast.ico")
+            .set_icon("assets/yodie/yodiefast.ico")
             .set("ProductName", "Spotifast")
             // Task Manager and the Windows mixer name the process by its description.
             .set("FileDescription", "Spotifast");

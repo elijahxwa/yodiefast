@@ -676,11 +676,10 @@ pub struct ViewOptions<'a> {
     pub plays_shown_rows: bool,
 }
 
-/// Tells one scan of the local files folder from another.
+/// Tells one scan of the local files folder from another. Yodie Land: by
+/// a counter, as a new scan's map could be given the old one's address.
 fn local_files_scan(app: &App) -> usize {
-    app.local_files
-        .as_ref()
-        .map_or(0, |(_, uris)| Arc::as_ptr(uris) as usize)
+    app.local_files_revision as usize
 }
 
 /// The page's rows as `view` shows them, cached per page and rebuilt only
@@ -2810,6 +2809,194 @@ pub fn top_songs(app: &mut App, ui: &mut egui::Ui) {
     );
 }
 
+/// Yodie Land: every song in the local files folder, whether a playlist
+/// lists it or not, by artist, then album, then file name, which usually
+/// starts with the track number. They play only on this computer.
+pub fn local_files(app: &mut App, ui: &mut egui::Ui) {
+    let palette = app.palette;
+    let locale = app.locale;
+    ui.add_space(12.0);
+    theme::text(
+        ui,
+        gettext(locale, "Local files"),
+        theme::bold(30.0),
+        palette.text,
+    );
+    let Some(folder) = app.settings.local_files_folder() else {
+        widgets::empty_state(
+            ui,
+            &palette,
+            Icon::Music,
+            &gettext(locale, "No music folder yet"),
+            &gettext(
+                locale,
+                "Pick the folder your music is in to see every song in it here.",
+            ),
+        );
+        ui.add_space(12.0);
+        ui.vertical_centered(|ui| {
+            if theme::pill_button(ui, &palette, &gettext(locale, "Choose folder"), true).clicked()
+            {
+                app.actions.push(Action::ChooseLocalFilesFolder);
+            }
+        });
+        return;
+    };
+    // A scan of a folder since replaced, or none yet, is still to come.
+    let files = app
+        .local_files
+        .as_ref()
+        .filter(|(scanned, _)| *scanned == folder)
+        .map(|(_, files)| Arc::clone(files));
+    let scan = local_files_scan(app) as u64;
+    let names = app.user_names_revision;
+    let items = files.as_ref().map(|files| {
+        table_items_hit(app, &Page::LocalFiles, scan, scan, names).unwrap_or_else(|| {
+            let rows = local_file_rows(files);
+            remember_table_items(app, Page::LocalFiles, scan, scan, names, rows)
+        })
+    });
+
+    ui.add_space(4.0);
+    let byline = match &items {
+        Some(items) => format!(
+            "{} · {}",
+            folder.display(),
+            songs_and_duration(locale, items.len() as u32, total_duration(items))
+        ),
+        None => folder.display().to_string(),
+    };
+    theme::text(ui, byline, theme::regular(13.5), palette.secondary);
+    ui.add_space(14.0);
+
+    let filter_id = egui::Id::unique("yodie-local-files-filter");
+    let mut filter = ui
+        .data(|data| data.get_temp::<String>(filter_id))
+        .unwrap_or_default();
+    ui.horizontal(|ui| {
+        widgets::search_field(
+            ui,
+            &palette,
+            locale,
+            filter_id.with("field"),
+            &mut filter,
+            &gettext(locale, "Find in local files"),
+            280.0,
+        );
+        ui.add_space(8.0);
+        let rescan = theme::pill_button(ui, &palette, &gettext(locale, "Rescan"), false)
+            .on_hover_text(gettext(
+                locale,
+                "Look for songs added to or removed from the folder. Music may pause for a moment.",
+            ));
+        if rescan.clicked() {
+            app.actions.push(Action::RescanLocalFiles);
+        }
+    });
+    ui.data_mut(|data| data.insert_temp(filter_id, filter.clone()));
+    ui.add_space(10.0);
+
+    // Spotify plays nothing from this folder on another device.
+    if matches!(app.target(), crate::app::Target::Remote(_)) {
+        theme::text(
+            ui,
+            gettext(
+                locale,
+                "Local files play only on this computer. Pick this computer under Devices to play them.",
+            ),
+            theme::regular(13.0),
+            palette.secondary,
+        );
+        ui.add_space(10.0);
+    }
+
+    let Some(items) = items else {
+        widgets::skeleton_rows(ui, &palette, locale, 10);
+        return;
+    };
+    if items.is_empty() {
+        widgets::empty_state(
+            ui,
+            &palette,
+            Icon::Music,
+            &gettext(locale, "No songs found"),
+            &gettext(
+                locale,
+                "Spotifast plays MP3, M4A and FLAC files that have a title, artist and length.",
+            ),
+        );
+        return;
+    }
+    // Built once per scan: a big folder has thousands of songs.
+    let uris_id = egui::Id::unique("yodie-local-files-uris");
+    let uris = match ui.data(|data| data.get_temp::<(u64, Arc<[String]>)>(uris_id)) {
+        Some((built, uris)) if built == scan => uris,
+        _ => {
+            let uris: Arc<[String]> = items
+                .iter()
+                .map(|(item, _, _)| item.uri().to_string())
+                .collect::<Vec<_>>()
+                .into();
+            ui.data_mut(|data| data.insert_temp(uris_id, (scan, Arc::clone(&uris))));
+            uris
+        }
+    };
+    table(
+        app,
+        ui,
+        Table {
+            items: &items,
+            row_offset: 0,
+            pagination: None,
+            context: RowContext::Uris(uris),
+            show_album: true,
+            show_cover: true,
+            show_added: false,
+            show_added_by: false,
+            show_plays: false,
+            page: Page::LocalFiles,
+            loading: false,
+            error: None,
+            can_load_more: false,
+            filter: &filter,
+            items_revision: scan,
+            plays_shown_rows: false,
+        },
+    );
+}
+
+/// Yodie Land: the local files page's rows, in the order it lists them.
+fn local_file_rows(
+    files: &HashMap<String, std::path::PathBuf>,
+) -> Vec<TableItem> {
+    let mut songs: Vec<(PlayableItem, &std::path::PathBuf)> = files
+        .iter()
+        .filter_map(|(uri, path)| {
+            crate::session_reads::local_track_from_uri(uri).map(|item| (item, path))
+        })
+        .collect();
+    let key = |item: &PlayableItem| match item {
+        PlayableItem::Track(track) => (
+            track
+                .artists
+                .first()
+                .map(|artist| artist.name.to_lowercase())
+                .unwrap_or_default(),
+            track
+                .album
+                .as_ref()
+                .map(|album| album.name.to_lowercase())
+                .unwrap_or_default(),
+        ),
+        _ => Default::default(),
+    };
+    songs.sort_by_cached_key(|(item, path)| (key(item), path.to_path_buf()));
+    songs
+        .into_iter()
+        .map(|(item, _)| (item, None, None))
+        .collect()
+}
+
 pub fn playlist(app: &mut App, ui: &mut egui::Ui, id: &str) {
     if !app.playlist_pages.contains_key(id) {
         app.ensure_loaded(Page::Playlist(id.to_string()));
@@ -3749,6 +3936,28 @@ mod tests {
     use super::*;
     use crate::api::models::{Album, ArtistRef, Image, Track};
     use crate::model::PlaylistPage;
+
+    #[test]
+    fn local_files_list_by_artist_then_album_then_file() {
+        let files: HashMap<String, std::path::PathBuf> = [
+            ("spotify:local:Zed:Zebra:Last:100", "z/01.mp3"),
+            ("spotify:local:Abba:Gold:Second+Song:200", "a/02 second.mp3"),
+            ("spotify:local:abba:Gold:First:180", "a/01 first.mp3"),
+            ("spotify:local:Abba:Arrival:Other:150", "a/arrival/05.mp3"),
+            ("not-a-local-uri", "x.mp3"),
+        ]
+        .into_iter()
+        .map(|(uri, path)| (uri.to_string(), std::path::PathBuf::from(path)))
+        .collect();
+        let names: Vec<String> = local_file_rows(&files)
+            .iter()
+            .map(|(item, _, _)| match item {
+                PlayableItem::Track(track) => track.name.clone(),
+                _ => String::new(),
+            })
+            .collect();
+        assert_eq!(names, ["Other", "First", "Second Song", "Last"]);
+    }
 
     /// A 2x display: the hero asks for 640, a card for 300.
     const TEST_HERO_ART: HeroArt = HeroArt {

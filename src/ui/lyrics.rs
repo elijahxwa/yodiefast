@@ -81,6 +81,95 @@ fn blend(from: egui::Color32, to: egui::Color32, t: f32) -> egui::Color32 {
     egui::Color32::from(egui::Rgba::from(from) * (1.0 - t) + egui::Rgba::from(to) * t)
 }
 
+/// Yodie Land: how often the sung line's fill moves on, while it fills.
+const WORD_FILL_FRAME: std::time::Duration = std::time::Duration::from_millis(33);
+
+/// Yodie Land: how far into line `index` the singing is, when it should be
+/// drawn filling in: word-by-word lyrics on, a line still lit, and text
+/// read left to right.
+fn word_fill(
+    app: &App,
+    lyrics: &crate::lyrics::Lyrics,
+    index: usize,
+    position_ms: u32,
+    lit: f32,
+    text: &str,
+) -> Option<f32> {
+    if !fills(app, text) || lit <= 0.0 {
+        return None;
+    }
+    lyrics
+        .sung_letters(index, position_ms)
+        .map(|(sung, _)| sung)
+}
+
+/// Yodie Land: whether a line of `text` can fill in: the switch is on and
+/// nothing in it reads right to left, which only the plain layout orders.
+fn fills(app: &App, text: &str) -> bool {
+    app.settings.word_by_word_lyrics && !fastframe_ui::bidi::has_rtl(text)
+}
+
+/// Yodie Land: asks for frames while the line being sung is filling in.
+fn keep_filling(
+    app: &App,
+    ui: &egui::Ui,
+    lyrics: &crate::lyrics::Lyrics,
+    active: Option<usize>,
+    now: &crate::app::NowPlaying,
+) {
+    if now.playing
+        && let Some(index) = active
+        && lyrics
+            .lines
+            .get(index)
+            .is_some_and(|line| fills(app, &line.text))
+        && let Some((sung, count)) = lyrics.sung_letters(index, now.position_ms)
+        && sung < count as f32
+    {
+        ui.ctx().request_repaint_after(WORD_FILL_FRAME);
+    }
+}
+
+/// Yodie Land: `text` laid out filling in as it is sung: the first `sung`
+/// letters in `sung_colour`, the rest in `unsung`, and the letter being
+/// sung part way between the two.
+fn filled_job(
+    text: &str,
+    font: egui::FontId,
+    unsung: Color32,
+    sung_colour: Color32,
+    sung: f32,
+    wrap: f32,
+) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = wrap;
+    job.wrap.break_anywhere = false;
+    let format = |color| egui::TextFormat {
+        font_id: font.clone(),
+        color,
+        ..Default::default()
+    };
+    let sung = sung.max(0.0);
+    let whole = sung.floor() as usize;
+    let at = |letters: usize| {
+        text.char_indices()
+            .nth(letters)
+            .map_or(text.len(), |(byte, _)| byte)
+    };
+    let (done, part) = (at(whole), at(whole + 1));
+    if done > 0 {
+        job.append(&text[..done], 0.0, format(sung_colour));
+    }
+    if part > done {
+        let colour = blend(unsung, sung_colour, sung - whole as f32);
+        job.append(&text[done..part], 0.0, format(colour));
+    }
+    if part < text.len() {
+        job.append(&text[part..], 0.0, format(unsung));
+    }
+    job
+}
+
 /// What a line `grown` times its quiet size is drawn from: the size its
 /// letters are laid out at, as a multiple of the quiet size, and how far
 /// that picture is then scaled. Letters are only ever drawn at the quiet
@@ -293,6 +382,7 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
     };
 
     let active = lyrics.active_line(now.position_ms);
+    keep_filling(app, ui, &lyrics, active, &now);
     let follow = app.lyrics_following && app.lyrics_line_shown != Some(active);
     // The line being sung is bold and in the accent colour; every other
     // line is quiet, regular text, the same before and after it has been
@@ -343,7 +433,14 @@ fn contents(app: &mut App, ui: &mut egui::Ui) {
                 } else {
                     Sense::hover()
                 };
-                let response = if crate::bidi::is_rtl(text) {
+                // Yodie Land: the sung line fills in with the accent as it
+                // is sung, the words still to come bright but not yet lit.
+                let fill = word_fill(app, &lyrics, index, now.position_ms, lit, text);
+                let response = if let Some(sung) = fill {
+                    let unsung = blend(quiet, palette.text, lit);
+                    let job = filled_job(text, font, unsung, color, sung, ui.available_width());
+                    ui.add(egui::Label::new(ui.painter().layout_job(job)).sense(sense))
+                } else if crate::bidi::is_rtl(text) {
                     let galley = crate::bidi::layout(
                         ui.painter(),
                         text,
@@ -457,6 +554,15 @@ const LYRICS_BESIDE_WIDTH: f32 = 640.0;
 /// ones keep a single column with a small cover in the heading.
 const COVER_BESIDE_MIN_WIDTH: f32 = 900.0;
 
+/// Yodie Land: where the cover's middle sits across the full-screen view
+/// (without the queue), and where the lyrics begin, as fractions of its width.
+const COVER_CENTRE_X: f32 = 0.25;
+const LYRICS_START_X: f32 = 0.55;
+
+/// Yodie Land: the height under the cover that its title and artist take,
+/// so cover and words together sit in the middle of the view.
+const COVER_BLOCK_BELOW: f32 = 70.0;
+
 /// Full screen with the cover large: beside the lyrics when there are
 /// words to follow, and alone in the middle when there are none, a calm
 /// view of what is playing.
@@ -507,8 +613,8 @@ fn with_cover(app: &mut App, ui: &mut egui::Ui, rect: Rect, top: f32) {
                 .min(below.height() - 150.0)
                 .max(120.0);
             let column = Rect::from_min_size(
-                pos2(below.left(), below.center().y - (side + 130.0) / 2.0),
-                vec2(side, side + 130.0),
+                pos2(below.left(), below.center().y - (side + COVER_BLOCK_BELOW) / 2.0),
+                vec2(side, side + COVER_BLOCK_BELOW),
             );
             big_cover(app, ui, column, Align::Min);
             let lyrics_avail = lyrics_end - column.right() - gap;
@@ -523,21 +629,26 @@ fn with_cover(app: &mut App, ui: &mut egui::Ui, rect: Rect, top: f32) {
             let mut content = ui.new_child(UiBuilder::new().max_rect(lyrics));
             fullscreen_contents(app, &mut content);
         } else {
-            // The cover and the lyrics are one group, centred in the window.
+            // Yodie Land: the cover sits in the left quarter of the window and
+            // the lyrics start a little past the middle, with open room
+            // between them, rather than one group centred in the window.
             let side = (below.width() * 0.38)
                 .clamp(200.0, 500.0)
                 .min(below.height() - 150.0)
                 .max(120.0);
-            let lyrics_width = (below.width() - side - gap).min(LYRICS_BESIDE_WIDTH);
-            let left = below.center().x - (side + gap + lyrics_width) / 2.0;
+            let left = (below.left() + below.width() * COVER_CENTRE_X - side / 2.0)
+                .max(below.left());
             let column = Rect::from_min_size(
-                pos2(left, below.center().y - (side + 130.0) / 2.0),
-                vec2(side, side + 130.0),
+                pos2(left, below.center().y - (side + COVER_BLOCK_BELOW) / 2.0),
+                vec2(side, side + COVER_BLOCK_BELOW),
             );
             big_cover(app, ui, column, Align::Min);
+            let lyrics_x =
+                (below.left() + below.width() * LYRICS_START_X).max(column.right() + gap);
+            let lyrics_width = (below.right() - lyrics_x).clamp(80.0, LYRICS_BESIDE_WIDTH);
             let lyrics = Rect::from_min_max(
-                pos2(column.right() + gap, below.top()),
-                pos2(column.right() + gap + lyrics_width, below.bottom()),
+                pos2(lyrics_x, below.top()),
+                pos2(lyrics_x + lyrics_width, below.bottom()),
             );
             let mut content = ui.new_child(UiBuilder::new().max_rect(lyrics));
             fullscreen_contents(app, &mut content);
@@ -614,20 +725,23 @@ fn with_cover(app: &mut App, ui: &mut egui::Ui, rect: Rect, top: f32) {
 }
 
 /// Yodie Land: the playing song's cover as a circle that pulses gently with
-/// the music, a soft ring around it, the title and artists centred beneath,
-/// and a progress bar under them. `_align` is kept for the callers' sake.
+/// the music, a soft ring around it, and the title and artists centred
+/// beneath. `_align` is kept for the callers' sake.
 fn big_cover(app: &mut App, ui: &mut egui::Ui, column: Rect, _align: Align) {
     let Some(now) = app.now_playing() else {
         return;
     };
-    // egui rounds corners up to 255 points, so a larger circle would show
-    // flat sides: keep the cover within that, centred in its column.
+    // Keep the cover a comfortable size, centred in its column.
     let side = column.width().min(500.0);
     let left = column.center().x - side / 2.0;
     let base = Rect::from_min_size(pos2(left, column.top()), vec2(side, side));
-    let pulse = cover_pulse(app, ui, &now);
+    // Yodie Land: the beat the player bar's handles pulse with too.
+    let pulse = super::yodie::beat(app, ui.ctx(), Some(&now));
     let cover = Rect::from_center_size(base.center(), base.size() * (1.0 + 0.025 * pulse));
-    let radius = (cover.width() / 2.0).min(255.0);
+    // Yodie Land: the full half-width, uncapped, so `playing_cover` always
+    // draws a true circle. A cap at 255 let a loud beat grow the cover past
+    // 510 points and briefly fall back to a rounded square.
+    let radius = cover.width() / 2.0;
     ui.painter().add(
         egui::epaint::Shadow {
             offset: [0, 18],
@@ -682,101 +796,6 @@ fn big_cover(app: &mut App, ui: &mut egui::Ui, column: Rect, _align: Align) {
         )
         .truncate(),
     );
-    let bar_top = text.min_rect().bottom() + 14.0;
-    progress_bar(
-        app,
-        ui,
-        &now,
-        Rect::from_min_size(pos2(left, bar_top), vec2(side, 4.0)),
-    );
-}
-
-/// How strongly the cover pulses now, from 0 to 1. With the sound to hand it
-/// follows the music's punches; otherwise a calm breath while it plays.
-fn cover_pulse(app: &App, ui: &egui::Ui, now: &crate::app::NowPlaying) -> f32 {
-    let ctx = ui.ctx();
-    let id = egui::Id::unique("yodie-cover-pulse");
-    let (prev, slow) = ctx
-        .data(|data| data.get_temp::<(f32, f32)>(id))
-        .unwrap_or((0.0, 0.0));
-    let mut slow = slow;
-    let target = if app.visualizer_sounding(Some(now)) {
-        let samples = app.winamp.tap.window(1024, app.visualizer_lag());
-        let energy = samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32;
-        let rms = energy.sqrt();
-        // After silence (a pause, a new song) start from what is heard now,
-        // so the first beat doesn't look huge.
-        if slow < 0.005 {
-            slow = rms;
-        }
-        slow += (rms - slow) * 0.03;
-        ((rms / slow.max(0.005) - 0.85) * 1.4).clamp(0.0, 1.0)
-    } else if now.playing {
-        let t = ctx.input(|input| input.time) as f32;
-        0.35 * (0.5 + 0.5 * (t * std::f32::consts::TAU / 1.6).sin())
-    } else {
-        slow = 0.0;
-        0.0
-    };
-    // Quick to swell, slow to settle, so it reads as a pulse, not a flicker.
-    let rate = if target > prev { 0.45 } else { 0.08 };
-    let level = prev + (target - prev) * rate;
-    ctx.data_mut(|data| data.insert_temp(id, (level, slow)));
-    if now.playing || level > 0.01 {
-        ctx.request_repaint_after(std::time::Duration::from_millis(16));
-    }
-    level
-}
-
-/// A slim progress bar with the times beneath; a click jumps there.
-fn progress_bar(app: &mut App, ui: &mut egui::Ui, now: &crate::app::NowPlaying, bar: Rect) {
-    let duration = now.duration_ms;
-    let position = match app.seek_preview {
-        Some(fraction) => (fraction * duration as f32) as u32,
-        None => now.position_ms,
-    };
-    let fraction = if duration > 0 {
-        (position as f32 / duration as f32).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    let painter = ui.painter();
-    painter.rect_filled(bar, 2.0, Color32::from_white_alpha(60));
-    let done = Rect::from_min_size(bar.min, vec2(bar.width() * fraction, bar.height()));
-    painter.rect_filled(done, 2.0, Color32::WHITE);
-    painter.circle_filled(pos2(done.right(), bar.center().y), 5.0, Color32::WHITE);
-    for (text, at, align) in [
-        (
-            crate::util::format_duration_ms(position),
-            bar.left_bottom(),
-            egui::Align2::LEFT_TOP,
-        ),
-        (
-            crate::util::format_duration_ms(duration),
-            bar.right_bottom(),
-            egui::Align2::RIGHT_TOP,
-        ),
-    ] {
-        painter.text(
-            at + vec2(0.0, 8.0),
-            align,
-            text,
-            theme::regular(12.0),
-            Color32::from_gray(210),
-        );
-    }
-    let hit = bar.expand2(vec2(0.0, 8.0));
-    let response = ui
-        .interact(hit, ui.scope_id().with("yodie-progress"), Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    if response.clicked()
-        && duration > 0
-        && let Some(pointer) = response.interact_pointer_pos()
-    {
-        let at = ((pointer.x - bar.left()) / bar.width()).clamp(0.0, 1.0);
-        app.actions
-            .push(Action::Seek((at * duration as f32) as u32));
-    }
 }
 
 /// Yodie Land: a slowly drifting gradient of the playing cover's colours,
@@ -1007,9 +1026,18 @@ fn background(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
     if milkdrop_backdrop(app, ui, rect) {
         return;
     }
-    if gradient_backdrop(app, ui, rect) {
-        return;
+    if !gradient_backdrop(app, ui, rect) {
+        art_backdrop(app, ui, rect);
     }
+    // Yodie Land: the theme's twinkling stars over the colours, as behind
+    // its other pages; MilkDrop above keeps the screen to itself.
+    if super::yodie::active(app) {
+        super::yodie::starfield(ui, rect);
+    }
+}
+
+/// The blurred cover behind the lyrics, for when its colours aren't known.
+fn art_backdrop(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
     let art = app
         .now_playing()
         .and_then(|now| preferred_backdrop_art(now.art_small, now.art_url));
@@ -1243,6 +1271,7 @@ fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
                 || (input.pointer.primary_down() && input.pointer.delta().y != 0.0)
         });
     let following = app.lyrics_following && !manual_scroll;
+    keep_filling(app, ui, &lyrics, active, &now);
     let follow = following && app.lyrics_line_shown != Some(active);
     let animation = crate::motion::scroll(ui.ctx(), 0.45);
     let size = (ui.available_width() * 0.046).clamp(28.0, 42.0);
@@ -1316,8 +1345,16 @@ fn fullscreen_contents(app: &mut App, ui: &mut egui::Ui) {
                 // Untimed words have nowhere to jump to, but a click on them
                 // is still on a line, so it must not reach the backdrop.
                 let sense = Sense::click();
-                let galley =
-                    crate::bidi::layout(ui.painter(), text, font, color, wrap, usize::MAX, None);
+                // Yodie Land: the sung line fills in with the accent as it
+                // is sung, the words still to come bright but not yet lit.
+                let fill = word_fill(app, &lyrics, index, now.position_ms, lit, text);
+                let galley = if let Some(sung) = fill {
+                    let unsung = blend(quiet, palette.text, lit);
+                    ui.painter()
+                        .layout_job(filled_job(text, font, unsung, color, sung, wrap))
+                } else {
+                    crate::bidi::layout(ui.painter(), text, font, color, wrap, usize::MAX, None)
+                };
                 let galley = scaled(galley, scale);
                 let center = ui.cursor().top() + galley.size().y * 0.5;
                 let edge = ((center - viewport.top()).min(viewport.bottom() - center)

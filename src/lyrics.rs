@@ -49,7 +49,26 @@ pub struct Line {
     /// When the line starts; `None` in lyrics that carry no timing.
     pub at_ms: Option<u32>,
     pub text: String,
+    /// Yodie Land: when each word starts being sung, where the lyrics say;
+    /// empty otherwise, and then the panel guesses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<Word>,
 }
+
+/// Yodie Land: the moment a line's singing reaches one of its letters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Word {
+    /// The letter, counted in characters from the start of the line's text.
+    /// One just past its last letter marks when the line has been sung.
+    pub at_char: usize,
+    pub at_ms: u32,
+}
+
+/// Yodie Land: how long a sung letter takes when nothing says, and the
+/// longest a guessed line may take to be sung however long its pause.
+const LETTER_MS: u32 = 110;
+const LINE_START_MS: u32 = 900;
+const SUNG_SHARE_OF_GAP: f32 = 0.9;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lyrics {
@@ -72,12 +91,103 @@ impl Lyrics {
             .partition_point(|line| line.at_ms.is_some_and(|at| at <= position_ms));
         started.checked_sub(1)
     }
+
+    /// Yodie Land: how many letters of line `index` have been sung at
+    /// `position_ms`, with a fraction for the one being sung, and how many
+    /// it has. Real word timing where the lyrics carry it; otherwise an even
+    /// sweep through the letters, over most of the pause before the next
+    /// line but no longer than the letters take to sing. `None` for lyrics
+    /// without timing and lines without words.
+    pub fn sung_letters(&self, index: usize, position_ms: u32) -> Option<(f32, usize)> {
+        if !self.synced {
+            return None;
+        }
+        let line = self.lines.get(index)?;
+        let start = line.at_ms?;
+        let count = line.text.chars().count();
+        if count == 0 {
+            return None;
+        }
+        let next = self.lines[index + 1..]
+            .iter()
+            .filter_map(|line| line.at_ms)
+            .find(|at| *at > start);
+        let marks = sweep_marks(line, start, count, next);
+        Some((letters_at(&marks, position_ms), count))
+    }
+}
+
+/// Yodie Land: the points a line's singing passes through, as (letters
+/// sung, time), each no earlier and no fewer than the one before, from no
+/// letters to all of them.
+fn sweep_marks(line: &Line, start: u32, count: usize, next: Option<u32>) -> Vec<(usize, u32)> {
+    let guessed = |from: u32, letters: usize| {
+        let letters = u32::try_from(letters).unwrap_or(u32::MAX);
+        let mut length = LINE_START_MS.saturating_add(LETTER_MS.saturating_mul(letters));
+        if let Some(next) = next.filter(|next| *next > from) {
+            length = length.min(((next - from) as f32 * SUNG_SHARE_OF_GAP) as u32);
+        }
+        from.saturating_add(length.max(1))
+    };
+    let mut marks: Vec<(usize, u32)> = Vec::with_capacity(line.words.len() + 2);
+    for word in &line.words {
+        let at_char = word.at_char.min(count);
+        if let Some(last) = marks.last_mut() {
+            if word.at_ms < last.1 || at_char < last.0 {
+                continue;
+            }
+            if at_char == last.0 {
+                *last = (at_char, word.at_ms);
+                continue;
+            }
+        }
+        marks.push((at_char, word.at_ms));
+    }
+    match marks.first() {
+        None => marks.push((0, start)),
+        Some(first) if first.0 > 0 => marks.insert(0, (0, first.1.min(start))),
+        Some(_) => {}
+    }
+    let last = *marks.last().unwrap_or(&(0, start));
+    if last.0 < count {
+        marks.push((count, guessed(last.1, count - last.0)));
+    }
+    marks
+}
+
+/// Yodie Land: letters sung at `position_ms` along `marks`.
+fn letters_at(marks: &[(usize, u32)], position_ms: u32) -> f32 {
+    let Some(first) = marks.first() else {
+        return 0.0;
+    };
+    if position_ms < first.1 {
+        return first.0 as f32;
+    }
+    for pair in marks.windows(2) {
+        let (from, to) = (pair[0], pair[1]);
+        if position_ms < to.1 {
+            let t = (position_ms - from.1) as f32 / (to.1 - from.1) as f32;
+            return from.0 as f32 + (to.0 - from.0) as f32 * t;
+        }
+    }
+    marks.last().map_or(0.0, |last| last.0 as f32)
 }
 
 /// Parses Spotify's `color-lyrics` response.
 pub fn from_spotify(json: &serde_json::Value) -> Option<Lyrics> {
     let lyrics = json.get("lyrics")?;
-    let synced = lyrics.get("syncType").and_then(|value| value.as_str()) == Some("LINE_SYNCED");
+    // Yodie Land: syllable-synced lyrics are timed lines too, with each
+    // syllable's start besides.
+    let synced = matches!(
+        lyrics.get("syncType").and_then(|value| value.as_str()),
+        Some("LINE_SYNCED" | "SYLLABLE_SYNCED")
+    );
+    let number = |value: &serde_json::Value| -> Option<u32> {
+        value
+            .as_str()
+            .and_then(|text| text.parse().ok())
+            .or_else(|| value.as_u64().and_then(|n| u32::try_from(n).ok()))
+    };
     let lines: Vec<Line> = lyrics
         .get("lines")?
         .as_array()?
@@ -89,16 +199,13 @@ pub fn from_spotify(json: &serde_json::Value) -> Option<Lyrics> {
             }
             let at_ms = line
                 .get("startTimeMs")
-                .and_then(|value| {
-                    value
-                        .as_str()
-                        .and_then(|text| text.parse().ok())
-                        .or_else(|| value.as_u64().and_then(|n| u32::try_from(n).ok()))
-                })
+                .and_then(number)
                 .filter(|_| synced);
+            let words = at_ms.map_or_else(Vec::new, |start| spotify_words(line, text, start, number));
             Some(Line {
                 at_ms,
                 text: text.to_string(),
+                words,
             })
         })
         .collect();
@@ -111,6 +218,71 @@ pub fn from_spotify(json: &serde_json::Value) -> Option<Lyrics> {
         synced,
         instrumental: false,
     })
+}
+
+/// Yodie Land: the syllable starts of one of Spotify's lines, each as long
+/// as its `numChars`, and when the line ends where Spotify says.
+fn spotify_words(
+    line: &serde_json::Value,
+    text: &str,
+    start: u32,
+    number: impl Fn(&serde_json::Value) -> Option<u32>,
+) -> Vec<Word> {
+    let count = text.chars().count();
+    // Syllables count the letters of Spotify's own words, spaces at their
+    // start included, which the line's text has lost.
+    let leading = line
+        .get("words")
+        .and_then(|value| value.as_str())
+        .map_or(0, |raw| raw.chars().take_while(|c| c.is_whitespace()).count());
+    let mut syllables = Vec::new();
+    for syllable in line
+        .get("syllables")
+        .and_then(|value| value.as_array())
+        .into_iter()
+        .flatten()
+    {
+        let (Some(at_ms), Some(chars)) = (
+            syllable.get("startTimeMs").and_then(&number),
+            syllable.get("numChars").and_then(&number),
+        ) else {
+            return Vec::new();
+        };
+        syllables.push((at_ms, chars as usize));
+    }
+    // Some answers time syllables from the line's start rather than the
+    // song's: then none of them reaches the line's own start.
+    let relative = syllables.first().is_some_and(|first| first.0 < start)
+        && syllables.iter().all(|syllable| syllable.0 < start);
+    let mut words = Vec::new();
+    let mut at_char = 0usize;
+    for (at_ms, chars) in syllables {
+        let at_ms = if relative {
+            at_ms.saturating_add(start)
+        } else {
+            at_ms
+        };
+        let letter = at_char.saturating_sub(leading);
+        if letter >= count {
+            break;
+        }
+        words.push(Word {
+            at_char: letter,
+            at_ms,
+        });
+        at_char = at_char.saturating_add(chars);
+    }
+    if let Some(end) = line
+        .get("endTimeMs")
+        .and_then(&number)
+        .filter(|end| *end > start)
+    {
+        words.push(Word {
+            at_char: count,
+            at_ms: end,
+        });
+    }
+    words
 }
 
 /// The cached answer at `path`, while it is fresh.
@@ -369,6 +541,7 @@ impl Record {
                 .map(|line| Line {
                     at_ms: None,
                     text: line.trim_end().to_string(),
+                    words: Vec::new(),
                 })
                 .collect(),
             synced: false,
@@ -666,6 +839,7 @@ pub fn from_text(text: &str) -> Option<Lyrics> {
             .map(|line| Line {
                 at_ms: None,
                 text: line.trim_end().to_string(),
+                words: Vec::new(),
             })
             .collect(),
         synced: false,
@@ -690,11 +864,24 @@ pub fn parse_lrc(text: &str) -> Vec<Line> {
         if times.is_empty() {
             continue;
         }
-        let body = rest.trim();
+        // Yodie Land: enhanced LRC times words with `<mm:ss.xx>` inside the
+        // line; they come out of the words and into `words`.
+        let (body, words) = word_stamps(rest);
+        let first = times[0];
         for at_ms in times {
+            // Words of a repeated line are timed for its first singing.
+            let words = words
+                .iter()
+                .map(|word| Word {
+                    at_char: word.at_char,
+                    at_ms: (i64::from(word.at_ms) + i64::from(at_ms) - i64::from(first))
+                        .clamp(0, i64::from(u32::MAX)) as u32,
+                })
+                .collect();
             lines.push(Line {
                 at_ms: Some(at_ms),
-                text: body.to_string(),
+                text: body.clone(),
+                words,
             });
         }
     }
@@ -702,10 +889,48 @@ pub fn parse_lrc(text: &str) -> Vec<Line> {
     lines
 }
 
+/// Yodie Land: a line's words without their `<mm:ss.xx>` stamps, trimmed,
+/// and where each stamp fell among the letters left.
+fn word_stamps(body: &str) -> (String, Vec<Word>) {
+    let mut text = String::with_capacity(body.len());
+    let mut words = Vec::new();
+    let mut letters = 0usize;
+    let mut rest = body;
+    while let Some(c) = rest.chars().next() {
+        if let Some((at_ms, length)) = stamp_in(rest, '<', '>') {
+            words.push(Word {
+                at_char: letters,
+                at_ms,
+            });
+            rest = &rest[length..];
+            continue;
+        }
+        text.push(c);
+        letters += 1;
+        rest = &rest[c.len_utf8()..];
+    }
+    let leading = text.chars().take_while(|c| c.is_whitespace()).count();
+    let trimmed = text.trim();
+    let count = trimmed.chars().count();
+    if count == 0 {
+        return (String::new(), Vec::new());
+    }
+    for word in &mut words {
+        word.at_char = word.at_char.saturating_sub(leading).min(count);
+    }
+    (trimmed.to_string(), words)
+}
+
 /// A timestamp at the head of `text`: its milliseconds and its length.
 fn leading_stamp(text: &str) -> Option<(u32, usize)> {
-    let inner = text.strip_prefix('[')?;
-    let close = inner.find(']')?;
+    stamp_in(text, '[', ']')
+}
+
+/// A `mm:ss.xx` timestamp between `open` and `close` at the head of
+/// `text`: its milliseconds and its length.
+fn stamp_in(text: &str, open: char, close_mark: char) -> Option<(u32, usize)> {
+    let inner = text.strip_prefix(open)?;
+    let close = inner.find(close_mark)?;
     let stamp = &inner[..close];
     let (minutes, seconds) = stamp.split_once(':')?;
     let (seconds, fraction) = match seconds.find(['.', ':']) {
@@ -722,7 +947,13 @@ fn leading_stamp(text: &str) -> Option<(u32, usize)> {
         Some(_) => return None,
         None => 0,
     };
-    Some((minutes * 60_000 + seconds * 1_000 + fraction_ms, close + 2))
+    // Yodie Land: a stamp too large for the clock is no stamp, rather than
+    // an overflow; word stamps sit in ordinary text.
+    let at_ms = minutes
+        .checked_mul(60_000)?
+        .checked_add(seconds.checked_mul(1_000)?)?
+        .checked_add(fraction_ms)?;
+    Some((at_ms, close + 2))
 }
 
 // ---- cache ------------------------------------------------------------------
@@ -1074,6 +1305,137 @@ mod tests {
             instrumental: false,
         };
         assert_eq!(plain.active_line(5_000), None);
+    }
+
+    // Yodie Land: word-by-word lyrics.
+    fn timed(text: &str) -> Lyrics {
+        Lyrics {
+            lines: parse_lrc(text),
+            synced: true,
+            instrumental: false,
+        }
+    }
+
+    #[test]
+    fn enhanced_lrc_words_leave_the_text_and_keep_their_letters() {
+        let lyrics = timed("[00:10.00] <00:10.00>Hello <00:11.00>world<00:12.00>\n[00:20]next");
+        let line = &lyrics.lines[0];
+        assert_eq!(line.text, "Hello world");
+        let words: Vec<(usize, u32)> = line.words.iter().map(|w| (w.at_char, w.at_ms)).collect();
+        assert_eq!(words, vec![(0, 10_000), (6, 11_000), (11, 12_000)]);
+        assert!(lyrics.lines[1].words.is_empty());
+        // A stray angle bracket is just a letter.
+        assert_eq!(timed("[00:01]<3 you").lines[0].text, "<3 you");
+    }
+
+    #[test]
+    fn real_word_timing_fills_each_word_in_its_own_time() {
+        let lyrics = timed("[00:10.00]<00:10.00>Hello <00:11.00>world<00:12.00>\n[00:20]next");
+        let sung = |at| lyrics.sung_letters(0, at).unwrap().0;
+        assert_eq!(sung(9_000), 0.0);
+        assert_eq!(sung(10_000), 0.0);
+        assert_eq!(sung(10_500), 3.0);
+        assert_eq!(sung(11_000), 6.0);
+        assert_eq!(sung(11_500), 8.5);
+        assert_eq!(sung(12_000), 11.0);
+        assert_eq!(sung(19_000), 11.0);
+        assert_eq!(lyrics.sung_letters(0, 0).unwrap().1, 11);
+    }
+
+    #[test]
+    fn a_line_without_word_timing_is_swept_evenly_and_never_slowly() {
+        // A short pause: most of it.
+        let lyrics = timed("[00:10.00]ab\n[00:11.00]cd");
+        assert_eq!(lyrics.sung_letters(0, 10_000), Some((0.0, 2)));
+        assert_eq!(lyrics.sung_letters(0, 10_450), Some((1.0, 2)));
+        assert_eq!(lyrics.sung_letters(0, 10_900), Some((2.0, 2)));
+        // A long pause: only as long as the letters take.
+        let long = timed("[00:10.00]ab\n[01:00.00]cd");
+        let length = LINE_START_MS + 2 * LETTER_MS;
+        assert_eq!(long.sung_letters(0, 10_000 + length).unwrap().0, 2.0);
+        assert!(long.sung_letters(0, 10_000 + length / 2).unwrap().0 < 2.0);
+        // The last line has no next to wait for.
+        assert_eq!(long.sung_letters(1, 60_000 + length).unwrap().0, 2.0);
+    }
+
+    #[test]
+    fn untimed_lines_and_empty_lines_are_not_swept() {
+        let mut lyrics = timed("[00:01]\n[00:02]words");
+        assert_eq!(lyrics.sung_letters(0, 1_500), None);
+        assert!(lyrics.sung_letters(1, 2_500).is_some());
+        assert_eq!(lyrics.sung_letters(9, 2_500), None);
+        lyrics.synced = false;
+        assert_eq!(lyrics.sung_letters(1, 2_500), None);
+    }
+
+    #[test]
+    fn out_of_order_word_stamps_are_ignored() {
+        let lyrics = timed("[00:10]<00:10>one <00:09>two <00:11>three\n[00:20]x");
+        let line = &lyrics.lines[0];
+        assert_eq!(line.text, "one two three");
+        assert_eq!(lyrics.sung_letters(0, 11_000).unwrap().0, 8.0);
+        // Whatever the stamps, the sweep only goes forwards.
+        let mut last = 0.0;
+        for at in (9_000..21_000).step_by(100) {
+            let sung = lyrics.sung_letters(0, at).unwrap().0;
+            assert!(sung >= last, "{sung} after {last} at {at}");
+            last = sung;
+        }
+        assert_eq!(last, 13.0);
+    }
+
+    #[test]
+    fn a_repeated_enhanced_line_moves_its_words_along() {
+        let lyrics = timed("[00:10.00][00:30.00]<00:10.00>la <00:11.00>la\n");
+        assert_eq!(lyrics.lines[1].words[1].at_ms, 31_000);
+    }
+
+    #[test]
+    fn spotify_syllables_become_word_timing() {
+        let json = serde_json::json!({"lyrics": {"syncType": "SYLLABLE_SYNCED", "lines": [
+            {"startTimeMs": "1000", "endTimeMs": "3000", "words": "Hi there",
+             "syllables": [{"startTimeMs": "1000", "numChars": "3"},
+                           {"startTimeMs": "2000", "numChars": 5}]},
+            {"startTimeMs": "4000", "endTimeMs": "0", "words": "plain", "syllables": []}
+        ]}});
+        let lyrics = from_spotify(&json).unwrap();
+        assert!(lyrics.synced);
+        let words: Vec<(usize, u32)> =
+            lyrics.lines[0].words.iter().map(|w| (w.at_char, w.at_ms)).collect();
+        assert_eq!(words, vec![(0, 1_000), (3, 2_000), (8, 3_000)]);
+        assert!(lyrics.lines[1].words.is_empty());
+        assert_eq!(lyrics.sung_letters(0, 2_500).unwrap().0, 5.5);
+    }
+
+    #[test]
+    fn spotify_syllables_timed_from_their_line_start_are_moved_along() {
+        let json = serde_json::json!({"lyrics": {"syncType": "SYLLABLE_SYNCED", "lines": [
+            {"startTimeMs": "10000", "words": " Hi there",
+             "syllables": [{"startTimeMs": "0", "numChars": "4"},
+                           {"startTimeMs": "500", "numChars": "5"}]}
+        ]}});
+        let lyrics = from_spotify(&json).unwrap();
+        let words: Vec<(usize, u32)> =
+            lyrics.lines[0].words.iter().map(|w| (w.at_char, w.at_ms)).collect();
+        assert_eq!(words, vec![(0, 10_000), (3, 10_500)]);
+    }
+
+    #[test]
+    fn a_stamp_too_large_for_the_clock_is_text() {
+        let lyrics = timed("[00:01]a <99999999:00>b");
+        assert_eq!(lyrics.lines[0].text, "a <99999999:00>b");
+        assert!(lyrics.lines[0].words.is_empty());
+    }
+
+    #[test]
+    fn lines_with_words_survive_the_cache() {
+        let lyrics = timed("[00:10.00]<00:10.00>Hello <00:11.00>world\n[00:20]plain");
+        let json = serde_json::to_string(&lyrics).unwrap();
+        assert!(!json.contains("\"words\":[]"));
+        let back: Lyrics = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, lyrics);
+        let old: Line = serde_json::from_str(r#"{"at_ms":1,"text":"a"}"#).unwrap();
+        assert!(old.words.is_empty());
     }
 
     #[test]

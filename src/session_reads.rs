@@ -1663,6 +1663,13 @@ fn local_track(id: &SpotifyUri, uri: String) -> Option<PlayableItem> {
     Some(PlayableItem::Track(track))
 }
 
+/// Yodie Land: a song in the local files folder as a track, from the
+/// `spotify:local:` URI the folder scan gave it.
+pub(crate) fn local_track_from_uri(uri: &str) -> Option<PlayableItem> {
+    let id = SpotifyUri::from_uri(uri).ok()?;
+    local_track(&id, uri.to_string())
+}
+
 /// Repair URI-derived labels, including old cached ones. Compare with the raw
 /// component first so custom names and already-decoded labels stay unchanged.
 pub(crate) fn normalize_local_track_labels(track: &mut Track) {

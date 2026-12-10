@@ -41,6 +41,8 @@ jobs:
           New-Item -ItemType Directory -Force Yodiefast | Out-Null
           Copy-Item target\x86_64-pc-windows-msvc\release\spotifast.exe Yodiefast\
           Copy-Item README.md, LICENSE, packaging\spotifast-portable.txt Yodiefast\
+          # Yodie Land: the icons' licences ask for their credit to travel with the app.
+          Copy-Item assets\yodie\CREDITS.md Yodiefast\yodie-credits.md
       - uses: actions/upload-artifact@v4
         with:
           name: Yodiefast-windows

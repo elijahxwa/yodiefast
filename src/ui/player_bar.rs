@@ -10,7 +10,8 @@ use crate::player::RepeatMode;
 use crate::theme::{self, Icon};
 use crate::util;
 
-use super::widgets::{PlaylistChecks, SliderEvent, thin_slider, thin_slider_at};
+use super::widgets::{PlaylistChecks, SliderEvent, thin_slider, thin_slider_with_handle};
+use super::yodie;
 
 /// How much of the playing art's tint the bar's fill carries.
 const TINT_STRENGTH: f32 = 0.12;
@@ -153,7 +154,20 @@ fn visualizer(app: &mut App, ui: &egui::Ui, rect: Rect, now: Option<&NowPlaying>
                 .player_bar_analyser
                 .step(&samples, std::time::Instant::now());
             let peaks = app.player_bar_analyser.peaks();
-            spectrum(&painter, rect, &levels, &peaks, &colours, strength);
+            // Yodie Land: under its theme the spectrum rises as smoke, in
+            // the theme's green whatever the cover, held still when less
+            // motion is asked for.
+            if super::yodie::active(app) {
+                let green = within_brightness(app.palette.accent, dark);
+                let time = if crate::motion::reduced(ui.ctx()) {
+                    0.0
+                } else {
+                    ui.input(|input| input.time)
+                };
+                super::yodie::smoke(&painter, rect, &levels, time, green, strength);
+            } else {
+                spectrum(&painter, rect, &levels, &peaks, &colours, strength);
+            }
             sounding || !app.player_bar_analyser.settled()
         }
         PlayerBarVis::Waveform => {
@@ -727,6 +741,8 @@ fn transport_id(ui: &mut egui::Ui, name: &'static str) -> egui::Id {
 
 fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region: Rect) {
     let palette = app.palette;
+    // Yodie Land: its look while its theme is picked.
+    let skin = yodie::active(app);
     // Everything here is placed with explicit rects: egui's implicit rows
     // centre each widget in the row height known when it is added, which
     // left earlier icons riding high next to the play disc.
@@ -794,19 +810,33 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
     }
 
     let id = transport_id(ui, "previous");
-    if theme::icon_button_in_cell(
-        ui,
-        id,
-        slot(widths[1]),
-        Icon::SkipBackFilled,
-        18.0,
-        dim,
-        palette.text,
-        hidden,
-        &gettext(app.locale, "Previous"),
-    )
-    .clicked()
-    {
+    let cell = slot(widths[1]);
+    // Yodie Land: leafy transport buttons while its theme is picked.
+    let previous = if skin {
+        yodie::transport_button(
+            ui,
+            &palette,
+            id,
+            cell,
+            yodie::Transport::Previous,
+            !enabled,
+            hidden,
+            &gettext(app.locale, "Previous"),
+        )
+    } else {
+        theme::icon_button_in_cell(
+            ui,
+            id,
+            cell,
+            Icon::SkipBackFilled,
+            18.0,
+            dim,
+            palette.text,
+            hidden,
+            &gettext(app.locale, "Previous"),
+        )
+    };
+    if previous.clicked() {
         app.actions.push(Action::Previous);
     }
 
@@ -828,41 +858,63 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
         };
         let hover = palette.text_hover();
         let id = transport_id(ui, "play");
-        if theme::circle_button_in_cell(
-            ui,
-            id,
-            disc,
-            icon,
-            36.0,
-            palette.text,
-            hover,
-            palette.window,
-            &if playing {
-                gettext(app.locale, "Pause")
+        let label = if playing {
+            gettext(app.locale, "Pause")
+        } else {
+            gettext(app.locale, "Play")
+        };
+        let button = if skin {
+            let look = if playing {
+                yodie::Transport::Pause
             } else {
-                gettext(app.locale, "Play")
-            },
-        )
-        .clicked()
-        {
+                yodie::Transport::Play
+            };
+            yodie::transport_button(ui, &palette, id, disc, look, false, hidden, &label)
+        } else {
+            theme::circle_button_in_cell(
+                ui,
+                id,
+                disc,
+                icon,
+                36.0,
+                palette.text,
+                hover,
+                palette.window,
+                &label,
+            )
+        };
+        if button.clicked() {
             app.actions.push(Action::TogglePlay);
         }
     }
 
     let id = transport_id(ui, "next");
-    if theme::icon_button_in_cell(
-        ui,
-        id,
-        slot(widths[3]),
-        Icon::SkipForwardFilled,
-        18.0,
-        dim,
-        palette.text,
-        hidden,
-        &gettext(app.locale, "Next"),
-    )
-    .clicked()
-    {
+    let cell = slot(widths[3]);
+    let next = if skin {
+        yodie::transport_button(
+            ui,
+            &palette,
+            id,
+            cell,
+            yodie::Transport::Next,
+            !enabled,
+            hidden,
+            &gettext(app.locale, "Next"),
+        )
+    } else {
+        theme::icon_button_in_cell(
+            ui,
+            id,
+            cell,
+            Icon::SkipForwardFilled,
+            18.0,
+            dim,
+            palette.text,
+            hidden,
+            &gettext(app.locale, "Next"),
+        )
+    };
+    if next.clicked() {
         app.actions.push(Action::Next);
     }
 
@@ -934,15 +986,37 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
     } else {
         0.0
     };
-    match thin_slider_at(
+    let slider_rect = slider_rect.round_ui();
+    let (seek, seek_touched) = thin_slider_with_handle(
         ui,
         &palette,
         egui::Id::unique("seek-slider"),
         &gettext(app.locale, "Playback position (%)"),
         fraction,
-        slider_rect.round_ui(),
+        slider_rect,
         None,
-    ) {
+        !skin,
+    );
+    // Yodie Land: a green dot for the handle, pulsing with the beat and
+    // growing while hovered or dragged.
+    if skin {
+        let at = match &seek {
+            SliderEvent::Dragging(value) | SliderEvent::Committed(value) => *value,
+            SliderEvent::None => app.seek_preview.unwrap_or(fraction),
+        };
+        let beat = yodie::beat(app, ui.ctx(), now);
+        yodie::dot_handle(
+            ui,
+            &palette,
+            egui::Id::unique("seek-slider"),
+            slider_rect,
+            at,
+            seek_touched,
+            beat,
+            now.is_some(),
+        );
+    }
+    match seek {
         SliderEvent::Dragging(value) => app.seek_preview = Some(value),
         SliderEvent::Committed(value) => {
             app.seek_preview = None;
@@ -1000,16 +1074,43 @@ fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_
             app.actions.push(Action::SetLyricsFullscreen(!inside));
         }
     }
+    // Yodie Land: its pulsing dot handle while its theme is picked.
+    let skin = yodie::active(app);
     let controls = ui.add_enabled_ui(adjustable, |ui| {
-        match thin_slider(
-            ui,
-            &palette,
-            egui::Id::unique("volume-slider"),
-            &gettext(app.locale, "Volume (%)"),
-            shown as f32 / 100.0,
-            92.0,
-            Some(0.05),
-        ) {
+        let volume_id = egui::Id::unique("volume-slider");
+        let volume_label = gettext(app.locale, "Volume (%)");
+        let volume = if skin {
+            // Yodie Land: a dot for the handle, pulsing with the beat.
+            let (_, rect) = ui.allocate_space(vec2(92.0, 16.0));
+            let (event, touched) = thin_slider_with_handle(
+                ui,
+                &palette,
+                volume_id,
+                &volume_label,
+                shown as f32 / 100.0,
+                rect,
+                Some(0.05),
+                false,
+            );
+            let at = match &event {
+                SliderEvent::Dragging(value) | SliderEvent::Committed(value) => *value,
+                SliderEvent::None => shown as f32 / 100.0,
+            };
+            let beat = yodie::beat(app, ui.ctx(), now);
+            yodie::dot_handle(ui, &palette, volume_id, rect, at, touched, beat, true);
+            event
+        } else {
+            thin_slider(
+                ui,
+                &palette,
+                volume_id,
+                &volume_label,
+                shown as f32 / 100.0,
+                92.0,
+                Some(0.05),
+            )
+        };
+        match volume {
             SliderEvent::Dragging(value) => {
                 app.volume_preview = Some(value);
                 app.actions

@@ -1593,6 +1593,18 @@ impl Drop for Shell {
 
 /// The window icon, from the shared runtime drawing.
 fn app_icon() -> egui::IconData {
+    // Yodie Land: the window and taskbar wear Yodiefast's own icon, the
+    // same picture as the exe's, falling back to Spotifast's if it cannot
+    // be read.
+    const YODIE: &[u8] = include_bytes!("../assets/yodie/app-icon.png");
+    if let Ok(image) = image::load_from_memory(YODIE) {
+        let image = image.to_rgba8();
+        return egui::IconData {
+            width: image.width(),
+            height: image.height(),
+            rgba: image.into_raw(),
+        };
+    }
     const SIZE: usize = 128;
     egui::IconData {
         rgba: util::app_icon_rgba(SIZE),
