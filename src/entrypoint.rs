@@ -561,6 +561,10 @@ pub(crate) fn run() -> eframe::Result<()> {
     #[cfg(not(feature = "demo"))]
     let load_themes = true;
     if load_themes {
+        // Yodie Land: a fresh copy, such as a friend's, gets the theme too.
+        if guarded {
+            crate::ui::yodie::install_theme(&app.dirs.config.join("themes"));
+        }
         app.load_custom_themes(&waker);
     }
     let receipt_shown = launch.receipt.is_some();

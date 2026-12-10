@@ -24,6 +24,24 @@ use crate::theme::Palette;
 /// The theme's file in the themes folder, as `Settings::custom_theme` keeps it.
 const THEME_FILE: &str = "Yodie Land.json";
 
+/// The theme itself, shipped inside the app so a fresh copy can pick it.
+const THEME_JSON: &str = include_str!("../../yodie/Yodie Land.json");
+
+/// Puts the Yodie Land theme in `themes` (the themes folder) unless a file
+/// of that name is already there, which is kept as it is, edits and all.
+/// Runs once at start, before the folder is listed; a failure only leaves
+/// the theme out of the list.
+pub fn install_theme(themes: &std::path::Path) {
+    let path = themes.join(THEME_FILE);
+    if path.exists() {
+        return;
+    }
+    let written = std::fs::create_dir_all(themes).and_then(|()| std::fs::write(&path, THEME_JSON));
+    if let Err(error) = written {
+        log::warn!("unable to add the Yodie Land theme: {error}");
+    }
+}
+
 /// Whether the Yodie Land look is on: its colour theme is the one picked
 /// and was read, so the art never shows over a palette it wasn't made for.
 pub fn active(app: &App) -> bool {
@@ -763,6 +781,25 @@ pub fn smoke(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_theme_is_added_once_and_never_overwritten() {
+        let themes = std::env::temp_dir().join(format!(
+            "yodie-theme-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&themes);
+        install_theme(&themes);
+        let path = themes.join(THEME_FILE);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), THEME_JSON);
+        // The shipped file is a palette the app can read.
+        let palette: Palette = fastframe_theme::parse_palette(THEME_JSON).unwrap();
+        assert_eq!(palette.accent, egui::Color32::from_rgb(0x78, 0xDE, 0x4A));
+        std::fs::write(&path, "edited").unwrap();
+        install_theme(&themes);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "edited");
+        let _ = std::fs::remove_dir_all(&themes);
+    }
 
     #[test]
     fn smoke_thins_away_in_silence_and_rises_with_the_music() {
