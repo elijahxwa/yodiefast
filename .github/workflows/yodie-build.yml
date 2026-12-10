@@ -1,10 +1,14 @@
 # Yodie Land: builds a portable Windows copy of Yodiefast on every change to
 # main (or by hand from the Actions tab), ready to download from the run page.
+# A tag named yodie-YYYY-MM-DD (or yodie-YYYY-MM-DD-2 for a second one that
+# day) also publishes the zip on a release page anyone can download from.
+# Those tags never read as version numbers, so the app's updater ignores them.
 name: Yodiefast for Windows
 
 on:
   push:
     branches: [main]
+    tags: ['yodie-*']
   workflow_dispatch:
 
 permissions:
@@ -48,3 +52,47 @@ jobs:
           name: Yodiefast-windows
           path: Yodiefast
           if-no-files-found: error
+
+  release:
+    needs: windows
+    if: startsWith(github.ref, 'refs/tags/yodie-')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: Yodiefast-windows
+          path: Yodiefast
+      - name: Publish the release page
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          # The tag's own message, if it has one, says what is new.
+          git fetch --force origin "+refs/tags/$TAG:refs/tags/$TAG"
+          news="$(git for-each-ref "refs/tags/$TAG" --format='%(contents)')"
+          day="$(date -d "${TAG:6:10}" '+%-d %b %Y')"
+          title="Yodiefast $day"
+          if [ "${#TAG}" -gt 16 ]; then title="$title (${TAG:17})"; fi
+          zip -qr Yodiefast-windows.zip Yodiefast
+          {
+            echo "## What's new"
+            echo
+            printf '%s\n' "$news"
+            echo
+            echo "## How to install"
+            echo
+            echo "1. Download **Yodiefast-windows.zip** below and unzip it anywhere."
+            echo "2. Open the **Yodiefast** folder and double-click **spotifast.exe**."
+            echo "3. If Windows says \"Windows protected your PC\", click **More info**, then **Run anyway**. The app isn't signed with a paid certificate."
+            echo "4. Sign in with your own Spotify account. **Spotify Premium** is needed."
+            echo "5. For the Yodie Land look, pick the **Yodie Land** theme in Settings > Appearance."
+            echo
+            echo "Nothing is installed: the folder is the whole app, and its settings stay in it. Delete the folder to remove it."
+            echo
+            echo "Only download Yodiefast from this page. Once you've signed in, the folder holds your sign-in: share this page's link, not your folder."
+          } > notes.md
+          gh release create "$TAG" Yodiefast-windows.zip \
+            --title "$title" --notes-file notes.md --latest
