@@ -73,9 +73,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     #[cfg(feature = "milkdrop")]
     if app.immersive() {
-        if lyrics::immersive(app, ui) {
-            player_bar::show(app, ui);
+        // Yodie Land: the controls float over MilkDrop, fading in and out.
+        // They also stay while the pointer rests on them or a key is pressed,
+        // and the pointer shows with them.
+        let awake = lyrics::immersive(app, ui) | player_bar::pointer_awake(ctx);
+        if awake {
+            ctx.set_cursor_icon(egui::CursorIcon::Default);
         }
+        player_bar::floating(app, ui, awake);
         lyrics::immersive_click(app, ui);
         devices::popup(app, ctx);
         dialogs::show(app, ctx);
@@ -94,10 +99,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             ),
         );
     }
-    player_bar::show(app, ui);
     if app.lyrics_fullscreen.is_some() {
+        // Yodie Land: no bar in full screen; its controls float over the
+        // lyrics and fade once the pointer rests.
         lyrics::fullscreen(app, ui);
+        let awake = player_bar::pointer_awake(ui.ctx());
+        player_bar::floating(app, ui, awake);
     } else {
+        player_bar::show(app, ui);
         if app.settings.sidebar_visible {
             sidebar::show(app, ui);
         }

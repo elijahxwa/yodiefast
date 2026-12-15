@@ -2897,7 +2897,8 @@ pub fn local_files(app: &mut App, ui: &mut egui::Ui) {
     ui.add_space(10.0);
 
     // Spotify plays nothing from this folder on another device.
-    if matches!(app.target(), crate::app::Target::Remote(_)) {
+    // Yodie Land: with Soloist chosen, they play on the built-in player.
+    if matches!(app.target(), crate::app::Target::Remote(_)) && !app.targets_own_soloist() {
         theme::text(
             ui,
             gettext(

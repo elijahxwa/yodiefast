@@ -646,14 +646,23 @@ fn paint_expanded_art(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
     let album_id = now.album_id.clone();
     let show_id = now.show_id.clone();
     let palette = app.palette;
+    // Yodie Land: rounder, with a soft glow in the song's colour behind.
+    let yodie = super::yodie::active(app);
+    let corner: u8 = if yodie { 14 } else { 8 };
+    let glow = if yodie {
+        super::yodie::song_colour(app, ui.ctx()).gamma_multiply(0.35)
+    } else {
+        egui::Color32::from_black_alpha(if palette.dark { 120 } else { 40 })
+    };
     ui.painter().add(
         egui::epaint::Shadow {
             offset: [0, 0],
-            blur: 28,
+            // Short enough not to be cut off at the sidebar's edges.
+            blur: if yodie { 22 } else { 28 },
             spread: 0,
-            color: egui::Color32::from_black_alpha(if palette.dark { 120 } else { 40 }),
+            color: glow,
         }
-        .as_shape(rect, egui::CornerRadius::same(8)),
+        .as_shape(rect, egui::CornerRadius::same(corner)),
     );
     super::widgets::playing_cover(
         ui,
@@ -662,7 +671,7 @@ fn paint_expanded_art(app: &mut App, ui: &mut egui::Ui, rect: Rect) {
         "sidebar-art",
         Some(&url),
         rect,
-        8.0,
+        f32::from(corner),
     );
     let art = ui.interact(rect, egui::Id::unique("sidebar-art"), Sense::click());
     let chevron_rect = Rect::from_center_size(
@@ -1053,6 +1062,18 @@ fn contents(app: &mut App, ui: &mut egui::Ui, grid_art: Option<Rect>) {
     .clicked()
     {
         app.actions.push(Action::FocusSearch);
+    }
+    // Yodie Land: FULCRUM's songs, shuffled, in one click.
+    if nav_row(
+        ui,
+        &palette,
+        Icon::Leaf,
+        &gettext(locale, "Yodie Mix"),
+        false,
+    )
+    .clicked()
+    {
+        app.actions.push(Action::PlayYodieMix);
     }
     // Yodie Land: the songs in the local files folder, once there is one.
     if app.settings.local_files_folder().is_some()

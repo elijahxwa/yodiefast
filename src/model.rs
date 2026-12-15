@@ -1477,6 +1477,8 @@ pub enum Action {
     /// Yodie Land: read the local files folder again for songs added or
     /// removed since. The player reads it only as it starts, so it restarts.
     RescanLocalFiles,
+    /// Yodie Land: FULCRUM's songs, his own and the ones he is on, shuffled.
+    PlayYodieMix,
     /// Pick a different skin each time the mini player opens.
     SetRandomSkin(bool),
     /// Cycle bars, scope, and off.

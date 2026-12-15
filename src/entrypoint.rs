@@ -565,6 +565,8 @@ pub(crate) fn run() -> eframe::Result<()> {
         if guarded {
             spotifast::ui::yodie::install_theme(&app.dirs.config.join("themes"));
         }
+        // Yodie Land: it is the app's only look.
+        spotifast::ui::yodie::wear_theme(&mut app.settings);
         app.load_custom_themes(&waker);
     }
     let receipt_shown = launch.receipt.is_some();

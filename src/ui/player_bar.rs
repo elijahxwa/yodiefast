@@ -46,6 +46,152 @@ pub(crate) fn end_tint_session(ctx: &egui::Context) {
 }
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
+    // Yodie Land: back in the window, the floating controls' timer starts
+    // afresh next time.
+    ui.ctx()
+        .data_mut(|data| data.remove::<f64>(egui::Id::unique(AWAKE_UNTIL_ID)));
+    // Yodie Land: buttons that are on wear the song's colour, as the
+    // sliders do. The theme's own colours come back after the bar.
+    let theme_palette = yodie::wear_song_palette(app, ui.ctx());
+    docked(app, ui);
+    yodie::take_off_song_palette(app, ui.ctx(), theme_palette);
+}
+
+/// Yodie Land: how long the floating controls stay after the pointer
+/// stops, and how long they take to fade.
+const AWAKE_SECONDS: f64 = 3.0;
+const FLOAT_FADE_SECONDS: f32 = 0.3;
+const AWAKE_UNTIL_ID: &str = "yodie-floating-bar-awake-until";
+/// Yodie Land: the soft shadow under the floating controls, darkest at
+/// the window's foot, and how far above them it fades out.
+const FLOAT_SHADE_ALPHA: u8 = 120;
+const FLOAT_SHADE_ABOVE: f32 = 48.0;
+
+/// Yodie Land: whether full-screen lyrics' floating controls should show:
+/// the pointer or a key moved in the last few seconds, or the pointer
+/// rests on the controls. Says when to look again.
+pub fn pointer_awake(ctx: &egui::Context) -> bool {
+    let id = egui::Id::unique(AWAKE_UNTIL_ID);
+    let screen = ctx.viewport_rect();
+    let band = Rect::from_min_max(
+        pos2(screen.left(), screen.bottom() - theme::PLAYER_BAR_HEIGHT),
+        screen.max,
+    );
+    let (now, stirred, over) = ctx.input(|input| {
+        let stirred = input.events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::Key { .. }
+                    | egui::Event::PointerMoved(_)
+                    | egui::Event::PointerButton { .. }
+                    | egui::Event::MouseWheel { .. }
+            )
+        }) || input.pointer.any_down();
+        let over = input.pointer.hover_pos().is_some_and(|pos| band.contains(pos));
+        (input.time, stirred, over)
+    });
+    // Arriving in full screen counts as a stir, so they show at first.
+    let until = ctx.data(|data| data.get_temp::<f64>(id));
+    let until = if stirred || over || until.is_none() {
+        let until = now + AWAKE_SECONDS;
+        ctx.data_mut(|data| data.insert_temp(id, until));
+        until
+    } else {
+        until.unwrap_or(now)
+    };
+    if now < until {
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(until - now));
+        true
+    } else {
+        false
+    }
+}
+
+/// Yodie Land: the player's controls floating over full screen, with no
+/// bar behind them: the transport and seek bar in the middle, the extras
+/// on the right, without the song (the cover shows it) or the lyrics
+/// button. A soft shadow keeps them readable over a bright picture. They
+/// fade in while `awake` and out once it isn't.
+pub fn floating(app: &mut App, ui: &mut egui::Ui, awake: bool) {
+    let ctx = ui.ctx().clone();
+    let fade = if crate::motion::reduced(&ctx) {
+        0.0
+    } else {
+        FLOAT_FADE_SECONDS
+    };
+    // They stay while the heart's playlist checklist is open over them.
+    let awake = awake || egui::Popup::is_id_open(&ctx, egui::Id::unique(LIKED_POPUP_ID));
+    let shown = ctx.animate_bool_with_time(egui::Id::unique("yodie-floating-bar"), awake, fade);
+    let now = app.now_playing();
+    // The playing row's leaf (in the queue column) still beats along.
+    if yodie::active(app) {
+        let colour = yodie::song_colour(app, &ctx);
+        let beat = yodie::beat(app, &ctx, now.as_ref());
+        yodie::publish_row_marker(&ctx, colour, beat);
+    } else {
+        yodie::clear_row_marker(&ctx);
+    }
+    if shown <= 0.0 {
+        return;
+    }
+    let screen = ctx.viewport_rect();
+    let band = Rect::from_min_max(
+        pos2(screen.left(), screen.bottom() - theme::PLAYER_BAR_HEIGHT),
+        screen.max,
+    );
+    let theme_palette = yodie::wear_song_palette(app, &ctx);
+    egui::Area::new(egui::Id::unique("yodie-player-bar-floating"))
+        .order(egui::Order::Middle)
+        .fixed_pos(band.min)
+        .show(&ctx, |ui| {
+            ui.expand_to_include_rect(band);
+            // A click that misses the controls stays here, rather than
+            // reaching the picture behind (which would leave or switch it).
+            ui.interact(band, egui::Id::unique("yodie-floating-bar-hit"), Sense::click());
+            ui.multiply_opacity(shown);
+            let mut mesh = egui::Mesh::default();
+            shaded(
+                &mut mesh,
+                Rect::from_min_max(pos2(band.left(), band.top() - FLOAT_SHADE_ABOVE), band.max),
+                Color32::TRANSPARENT,
+                Color32::from_black_alpha(FLOAT_SHADE_ALPHA),
+            );
+            ui.painter().add(egui::Shape::mesh(mesh));
+            let rect = band.shrink2(vec2(16.0, 0.0));
+            let side = (rect.width() * 0.3).clamp(200.0, 420.0);
+            let center = Rect::from_min_max(
+                pos2(rect.left() + side, rect.top()),
+                pos2(rect.right() - side, rect.bottom()),
+            );
+            transport(app, ui, now.as_ref(), center);
+            let right_band = Rect::from_min_size(
+                pos2(rect.right() - side, rect.center().y - 15.0),
+                vec2(side, 30.0),
+            );
+            let mut right_ui = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(right_band)
+                    .layout(Layout::right_to_left(Align::Center)),
+            );
+            let transport_right = center.center().x + transport_width() / 2.0;
+            extras(app, &mut right_ui, now.as_ref(), transport_right);
+            // The heart, which went with the song's corner, floats just left
+            // of the extras, if the transport leaves it room.
+            if let Some(now) = now.as_ref().filter(|now| !now.is_episode) {
+                let heart_x = right_ui.min_rect().left() - 6.0 - 15.0;
+                if heart_x - 15.0 - transport_right >= TRANSPORT_GAP {
+                    let heart_rect =
+                        Rect::from_center_size(pos2(heart_x, rect.center().y), Vec2::splat(30.0));
+                    let song = app.now_playing_item();
+                    heart(app, ui, now, song.as_ref(), heart_rect);
+                }
+            }
+        });
+    yodie::take_off_song_palette(app, &ctx, theme_palette);
+}
+
+/// The bar docked along the window's foot.
+fn docked(app: &mut App, ui: &mut egui::Ui) {
     let palette = app.palette;
     let fill = eased_fill(ui.ctx(), palette.panel, app.now_playing_tint());
     egui::Panel::bottom("player-bar")
@@ -62,6 +208,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             let now = app.now_playing();
             // The whole bar, margins included, behind everything else.
             let behind = rect.expand2(vec2(16.0, 0.0));
+            // Yodie Land: the song's colour rising faintly from the bar's
+            // foot, and kept, with the beat, for the playing row's leaf.
+            if yodie::active(app) {
+                let colour = yodie::song_colour(app, ui.ctx());
+                yodie::bar_glow(ui.painter(), behind, colour);
+                let beat = yodie::beat(app, ui.ctx(), now.as_ref());
+                yodie::publish_row_marker(ui.ctx(), colour, beat);
+            } else {
+                yodie::clear_row_marker(ui.ctx());
+            }
             if visualizer(app, ui, behind, now.as_ref()) {
                 theme::visualiser_frame(ui.ctx(), app.visualiser_fps());
             }
@@ -155,10 +311,11 @@ fn visualizer(app: &mut App, ui: &egui::Ui, rect: Rect, now: Option<&NowPlaying>
                 .step(&samples, std::time::Instant::now());
             let peaks = app.player_bar_analyser.peaks();
             // Yodie Land: under its theme the spectrum rises as smoke, in
-            // the theme's green whatever the cover, held still when less
-            // motion is asked for.
+            // the song's colour (green for a colourless cover), held still
+            // when less motion is asked for.
             if super::yodie::active(app) {
-                let green = within_brightness(app.palette.accent, dark);
+                let song = super::yodie::song_colour(app, ui.ctx());
+                let green = within_brightness(song, dark);
                 let time = if crate::motion::reduced(ui.ctx()) {
                     0.0
                 } else {
@@ -617,105 +774,118 @@ fn now_playing_block(app: &mut App, ui: &mut egui::Ui, region: Rect, now: Option
     }
 
     if !now.is_episode {
-        let saved = app.is_saved(&now.uri).unwrap_or(false);
-        // A liked heart stays green under the pointer, like shuffle.
-        let (icon, color, hover, tooltip) = if saved {
-            (
-                Icon::HeartFilled,
-                palette.accent,
-                palette.accent_hover,
-                gettext(app.locale, "Add to playlist"),
-            )
-        } else {
-            (
-                Icon::Heart,
-                palette.secondary,
-                palette.text,
-                gettext(app.locale, "Save to Liked Songs"),
-            )
-        };
         // Sit the heart just past the actual text, not at the region's far
         // edge, so it stays visually attached to the title.
         let heart_x = (text_left + displayed_text_width + 21.0).min(region.right() - 21.0);
         let heart_rect = Rect::from_center_size(pos2(heart_x, cy), Vec2::splat(30.0));
-        let mut heart_ui = ui.new_child(
-            UiBuilder::new()
-                .max_rect(heart_rect)
-                .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
-        );
-        let response = theme::icon_button(&mut heart_ui, icon, 17.0, color, hover, &tooltip);
-        let popup_id = egui::Id::unique(LIKED_POPUP_ID);
-        let query_id = popup_id.with("query");
-        let checks_id = popup_id.with("checks");
-        // What the menu holds while open, dropped once it closes.
-        let forget = |ui: &mut egui::Ui| {
-            ui.data_mut(|data| {
-                data.remove::<String>(query_id);
-                data.remove::<PlaylistChecks>(checks_id);
-            });
-        };
-        // A liked song's heart opens a checklist of Liked Songs and the
-        // playlists, as Spotify's phone app does: checks change nothing
-        // until Done, and a click outside drops them. The first click on a
-        // song not yet liked still likes it at once (#792).
-        match song.as_ref().filter(|_| saved) {
-            None => {
-                egui::Popup::close_id(ui.ctx(), popup_id);
-                forget(ui);
-                if response.clicked() {
-                    app.actions.push(Action::ToggleSaved(now.uri.clone()));
-                }
+        heart(app, ui, now, song.as_ref(), heart_rect);
+    }
+}
+
+/// The playing song's heart in `heart_rect`: a click likes it, and a liked
+/// song's heart opens its playlist checklist.
+fn heart(
+    app: &mut App,
+    ui: &mut egui::Ui,
+    now: &NowPlaying,
+    song: Option<&crate::api::models::PlayableItem>,
+    heart_rect: Rect,
+) {
+    let palette = app.palette;
+    let saved = app.is_saved(&now.uri).unwrap_or(false);
+    // A liked heart stays green under the pointer, like shuffle.
+    let (icon, color, hover, tooltip) = if saved {
+        (
+            Icon::HeartFilled,
+            palette.accent,
+            palette.accent_hover,
+            gettext(app.locale, "Add to playlist"),
+        )
+    } else {
+        (
+            Icon::Heart,
+            palette.secondary,
+            palette.text,
+            gettext(app.locale, "Save to Liked Songs"),
+        )
+    };
+    let mut heart_ui = ui.new_child(
+        UiBuilder::new()
+            .max_rect(heart_rect)
+            .layout(Layout::centered_and_justified(egui::Direction::LeftToRight)),
+    );
+    let response = theme::icon_button(&mut heart_ui, icon, 17.0, color, hover, &tooltip);
+    let popup_id = egui::Id::unique(LIKED_POPUP_ID);
+    let query_id = popup_id.with("query");
+    let checks_id = popup_id.with("checks");
+    // What the menu holds while open, dropped once it closes.
+    let forget = |ui: &mut egui::Ui| {
+        ui.data_mut(|data| {
+            data.remove::<String>(query_id);
+            data.remove::<PlaylistChecks>(checks_id);
+        });
+    };
+    // A liked song's heart opens a checklist of Liked Songs and the
+    // playlists, as Spotify's phone app does: checks change nothing
+    // until Done, and a click outside drops them. The first click on a
+    // song not yet liked still likes it at once (#792).
+    match song.filter(|_| saved) {
+        None => {
+            egui::Popup::close_id(ui.ctx(), popup_id);
+            forget(ui);
+            if response.clicked() {
+                app.actions.push(Action::ToggleSaved(now.uri.clone()));
             }
-            Some(item) => {
-                let shown = fastframe_ui::Menu::new()
-                    .id(popup_id)
-                    .close_on_click_outside(true)
-                    .show(&response, |menu| {
-                        let ui = menu.ui();
-                        let stored = ui.data(|data| data.get_temp::<String>(query_id));
-                        let fresh = stored.is_none();
-                        let mut query = stored.unwrap_or_default();
-                        let mut checks = ui
-                            .data(|data| data.get_temp::<PlaylistChecks>(checks_id))
-                            .filter(|checks| checks.uri == item.uri())
-                            .unwrap_or_else(|| PlaylistChecks::new(app, item));
-                        let before = app.actions.len();
-                        let field = super::widgets::playlist_picker(
-                            ui,
-                            app,
-                            std::slice::from_ref(item),
-                            &mut query,
-                            Some(&mut checks),
-                        );
-                        if fresh {
-                            field.request_focus();
+        }
+        Some(item) => {
+            let shown = fastframe_ui::Menu::new()
+                .id(popup_id)
+                .close_on_click_outside(true)
+                .show(&response, |menu| {
+                    let ui = menu.ui();
+                    let stored = ui.data(|data| data.get_temp::<String>(query_id));
+                    let fresh = stored.is_none();
+                    let mut query = stored.unwrap_or_default();
+                    let mut checks = ui
+                        .data(|data| data.get_temp::<PlaylistChecks>(checks_id))
+                        .filter(|checks| checks.uri == item.uri())
+                        .unwrap_or_else(|| PlaylistChecks::new(app, item));
+                    let before = app.actions.len();
+                    let field = super::widgets::playlist_picker(
+                        ui,
+                        app,
+                        std::slice::from_ref(item),
+                        &mut query,
+                        Some(&mut checks),
+                    );
+                    if fresh {
+                        field.request_focus();
+                    }
+                    super::widgets::picker_separator(ui, &palette);
+                    let done = ui
+                        .with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            theme::pill_button(ui, &palette, &gettext(app.locale, "Done"), true)
+                        })
+                        .inner
+                        .clicked();
+                    if done {
+                        if !checks.liked {
+                            app.actions.push(Action::ToggleSaved(now.uri.clone()));
                         }
-                        super::widgets::picker_separator(ui, &palette);
-                        let done = ui
-                            .with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                theme::pill_button(ui, &palette, &gettext(app.locale, "Done"), true)
-                            })
-                            .inner
-                            .clicked();
-                        if done {
-                            if !checks.liked {
-                                app.actions.push(Action::ToggleSaved(now.uri.clone()));
-                            }
-                            let changes = checks.changes(app, item);
-                            app.actions.extend(changes);
-                        }
-                        ui.data_mut(|data| {
-                            data.insert_temp(query_id, query);
-                            data.insert_temp(checks_id, checks);
-                        });
-                        // Done or New playlist closes it.
-                        if done || app.actions.len() > before {
-                            menu.close();
-                        }
+                        let changes = checks.changes(app, item);
+                        app.actions.extend(changes);
+                    }
+                    ui.data_mut(|data| {
+                        data.insert_temp(query_id, query);
+                        data.insert_temp(checks_id, checks);
                     });
-                if shown.is_none() {
-                    forget(ui);
-                }
+                    // Done or New playlist closes it.
+                    if done || app.actions.len() > before {
+                        menu.close();
+                    }
+                });
+            if shown.is_none() {
+                forget(ui);
             }
         }
     }
@@ -987,9 +1157,11 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
         0.0
     };
     let slider_rect = slider_rect.round_ui();
+    // Yodie Land: the slider wears the song's colour.
+    let slider_palette = yodie::song_palette(app, ui.ctx());
     let (seek, seek_touched) = thin_slider_with_handle(
         ui,
-        &palette,
+        &slider_palette,
         egui::Id::unique("seek-slider"),
         &gettext(app.locale, "Playback position (%)"),
         fraction,
@@ -1007,7 +1179,7 @@ fn transport(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, region:
         let beat = yodie::beat(app, ui.ctx(), now);
         yodie::dot_handle(
             ui,
-            &palette,
+            &slider_palette,
             egui::Id::unique("seek-slider"),
             slider_rect,
             at,
@@ -1076,6 +1248,8 @@ fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_
     }
     // Yodie Land: its pulsing dot handle while its theme is picked.
     let skin = yodie::active(app);
+    // Yodie Land: the volume slider wears the song's colour.
+    let slider_palette = yodie::song_palette(app, ui.ctx());
     let controls = ui.add_enabled_ui(adjustable, |ui| {
         let volume_id = egui::Id::unique("volume-slider");
         let volume_label = gettext(app.locale, "Volume (%)");
@@ -1084,7 +1258,7 @@ fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_
             let (_, rect) = ui.allocate_space(vec2(92.0, 16.0));
             let (event, touched) = thin_slider_with_handle(
                 ui,
-                &palette,
+                &slider_palette,
                 volume_id,
                 &volume_label,
                 shown as f32 / 100.0,
@@ -1097,7 +1271,7 @@ fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_
                 SliderEvent::None => shown as f32 / 100.0,
             };
             let beat = yodie::beat(app, ui.ctx(), now);
-            yodie::dot_handle(ui, &palette, volume_id, rect, at, touched, beat, true);
+            yodie::dot_handle(ui, &slider_palette, volume_id, rect, at, touched, beat, true);
             event
         } else {
             thin_slider(
@@ -1212,19 +1386,21 @@ fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_
                 .collect(),
         });
     }
-    if theme::icon_button(
-        ui,
-        Icon::Mic,
-        18.0,
-        if app.show_lyrics_panel {
-            palette.accent
-        } else {
-            palette.secondary
-        },
-        palette.text,
-        &gettext(app.locale, "Lyrics"),
-    )
-    .clicked()
+    // Yodie Land: no lyrics button in full screen, which shows them already.
+    if app.lyrics_fullscreen.is_none()
+        && theme::icon_button(
+            ui,
+            Icon::Mic,
+            18.0,
+            if app.show_lyrics_panel {
+                palette.accent
+            } else {
+                palette.secondary
+            },
+            palette.text,
+            &gettext(app.locale, "Lyrics"),
+        )
+        .clicked()
     {
         app.actions.push(Action::ToggleLyricsPanel);
     }
@@ -1248,7 +1424,10 @@ fn extras(app: &mut App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_
     {
         app.actions.push(Action::ToggleFriendsPanel);
     }
-    stream_badge(app, ui, now, transport_right);
+    // Yodie Land: no stream quality badge beside the extras.
+    if !yodie::active(app) {
+        stream_badge(app, ui, now, transport_right);
+    }
 }
 
 fn stream_badge(app: &App, ui: &mut egui::Ui, now: Option<&NowPlaying>, transport_right: f32) {

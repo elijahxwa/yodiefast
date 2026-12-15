@@ -17,6 +17,8 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 pub use audio::OutputVolume;
 pub use protocol::Client;
+// Yodie Land: how a playback state names the DJ's voice.
+pub use protocol::DJ_VOICE;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};

@@ -117,7 +117,20 @@ pub(super) fn paint_cover_with_thumbnail(
         } else {
             palette.surface_active
         };
-        if radius >= rect.width() / 2.0 - 0.5 {
+        // Yodie Land: a round cover turning over narrows, picture or not.
+        let flip = ui
+            .ctx()
+            .data(|data| data.get_temp::<f32>(cover_flip_id()))
+            .unwrap_or(1.0);
+        if radius >= rect.width() / 2.0 - 0.5 && flip < 1.0 {
+            let half = rect.width() / 2.0;
+            painter.add(egui::Shape::ellipse_filled(
+                rect.center(),
+                egui::vec2(half * flip, half),
+                fill,
+            ));
+            return;
+        } else if radius >= rect.width() / 2.0 - 0.5 {
             painter.circle_filled(rect.center(), rect.width() / 2.0, fill);
         } else {
             painter.rect_filled(rect, corner, fill);
@@ -327,13 +340,61 @@ fn paint_cover_texture(
 /// Marks a cover drawn as a full circle (see `paint_cover_with_thumbnail`).
 const CIRCLE: CornerRadius = CornerRadius::same(u8::MAX);
 
+/// Yodie Land: where the turn of the round covers painted next is kept.
+fn cover_spin_id() -> egui::Id {
+    egui::Id::unique("yodie-cover-spin-now")
+}
+
+/// Yodie Land: where the width of the round covers painted next is kept.
+fn cover_flip_id() -> egui::Id {
+    egui::Id::unique("yodie-cover-flip-now")
+}
+
+/// Yodie Land: narrows the round covers painted from now on to `width` of
+/// their size across (1 face on, 0 edge on), shaded darker as they turn,
+/// as the full-screen cover turning over like a record; `None` stops. Set
+/// it just around that one cover.
+pub fn set_cover_flip(ctx: &egui::Context, width: Option<f32>) {
+    ctx.data_mut(|data| match width {
+        Some(width) => {
+            data.insert_temp(cover_flip_id(), width.clamp(0.0, 1.0));
+        }
+        None => data.remove::<f32>(cover_flip_id()),
+    });
+}
+
+/// Yodie Land: turns the round covers painted from now on by `angle`
+/// radians, clockwise, as the spinning full-screen cover is; `None` stops.
+/// Set it just around the one cover that spins.
+pub fn set_cover_spin(ctx: &egui::Context, angle: Option<f32>) {
+    ctx.data_mut(|data| match angle {
+        Some(angle) => {
+            data.insert_temp(cover_spin_id(), angle);
+        }
+        None => data.remove::<f32>(cover_spin_id()),
+    });
+}
+
 /// `texture` cut to the circle inside `rect`, as a fan of triangles, with a
 /// hairline dark outline that hides the rim's steps.
 fn paint_circle_texture(ui: &Ui, texture: egui::TextureId, rect: Rect, uv: Rect) {
     let centre = rect.center();
     let radius = rect.width().min(rect.height()) / 2.0;
+    // Yodie Land: a spinning cover samples its picture turned back by the
+    // spin, so the picture turns forwards.
+    let spin = ui
+        .ctx()
+        .data(|data| data.get_temp::<f32>(cover_spin_id()))
+        .unwrap_or(0.0);
+    let (back_sin, back_cos) = (-spin).sin_cos();
+    // Yodie Land: turning over, the circle narrows to an ellipse and darkens.
+    let flip = ui
+        .ctx()
+        .data(|data| data.get_temp::<f32>(cover_flip_id()))
+        .unwrap_or(1.0);
+    let white = Color32::WHITE.gamma_multiply(0.55 + 0.45 * flip);
+    let white = Color32::from_rgba_premultiplied(white.r(), white.g(), white.b(), 255);
     let mut mesh = egui::Mesh::with_texture(texture);
-    let white = Color32::WHITE;
     mesh.vertices.push(egui::epaint::Vertex {
         pos: centre,
         uv: uv.center(),
@@ -344,11 +405,17 @@ fn paint_circle_texture(ui: &Ui, texture: egui::TextureId, rect: Rect, uv: Rect)
         let angle = i as f32 / STEPS as f32 * std::f32::consts::TAU;
         let (sin, cos) = angle.sin_cos();
         let pos = centre + egui::vec2(cos, sin) * radius;
+        let off = pos - centre;
+        let sample = centre
+            + egui::vec2(
+                off.x * back_cos - off.y * back_sin,
+                off.x * back_sin + off.y * back_cos,
+            );
         mesh.vertices.push(egui::epaint::Vertex {
-            pos,
+            pos: pos2(centre.x + (pos.x - centre.x) * flip, pos.y),
             uv: pos2(
-                uv.min.x + uv.width() * (pos.x - rect.left()) / rect.width(),
-                uv.min.y + uv.height() * (pos.y - rect.top()) / rect.height(),
+                uv.min.x + uv.width() * (sample.x - rect.left()) / rect.width(),
+                uv.min.y + uv.height() * (sample.y - rect.top()) / rect.height(),
             ),
             color: white,
         });
@@ -358,11 +425,16 @@ fn paint_circle_texture(ui: &Ui, texture: egui::TextureId, rect: Rect, uv: Rect)
     }
     let painter = ui.painter();
     painter.add(egui::Shape::mesh(mesh));
-    painter.circle_stroke(
-        centre,
-        radius,
-        egui::Stroke::new(1.0, Color32::from_black_alpha(90)),
-    );
+    let outline = egui::Stroke::new(1.0, Color32::from_black_alpha(90));
+    if flip >= 1.0 {
+        painter.circle_stroke(centre, radius, outline);
+    } else {
+        painter.add(egui::Shape::ellipse_stroke(
+            centre,
+            egui::vec2(radius * flip, radius),
+            outline,
+        ));
+    }
 }
 
 /// A soft drop shadow under a cover or card.
@@ -2090,7 +2162,10 @@ pub(crate) fn number_cell(
         };
         theme::paint_icon(ui, icon, cell, 14.0, palette.text);
     } else if look.playing {
-        theme::paint_icon(ui, Icon::AudioLines, cell, 16.0, palette.accent);
+        // Yodie Land: a leaf in the song's colour, pulsing with the beat.
+        if !super::yodie::paint_row_marker(ui, cell, 16.0) {
+            theme::paint_icon(ui, Icon::AudioLines, cell, 16.0, palette.accent);
+        }
     } else {
         let color = if look.is_current {
             palette.accent
@@ -2165,7 +2240,10 @@ pub(crate) fn cover_cell(
             theme::paint_icon(ui, icon, cover_rect, 16.0, Color32::WHITE);
         } else if look.playing {
             scrim(110);
-            theme::paint_icon(ui, Icon::AudioLines, cover_rect, 16.0, palette.accent);
+            // Yodie Land: a leaf in the song's colour, pulsing with the beat.
+            if !super::yodie::paint_row_marker(ui, cover_rect, 16.0) {
+                theme::paint_icon(ui, Icon::AudioLines, cover_rect, 16.0, palette.accent);
+            }
         }
     }
 }
@@ -3263,12 +3341,15 @@ pub fn error_row(ui: &mut Ui, app: &mut App, message: &str, retry: Option<Page>)
 /// Where a page has nothing to show: fastframe-ui's empty state.
 pub fn empty_state(ui: &mut Ui, palette: &Palette, icon: Icon, title: &str, body: &str) {
     ui.add_space(48.0);
-    ui.add(
+    let empty = ui.add(
         fastframe_ui::Empty::new()
             .icon(icon.image(palette.dim, 40.0))
             .title(title)
             .description(body),
     );
+    // Yodie Land: twinkling stars round the icon, and a line of its own,
+    // though not for being offline, where a joke would read as mocking.
+    super::yodie::empty_flourish(ui, empty.rect, title, palette.dim, icon != Icon::WifiOff);
 }
 
 pub enum SliderEvent {

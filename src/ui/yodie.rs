@@ -42,6 +42,24 @@ pub fn install_theme(themes: &std::path::Path) {
     }
 }
 
+/// Makes Yodie Land the app's one look: picks the theme and takes its
+/// colours from the copy built into the app, so it holds even before the
+/// themes folder is read, or with the file gone. Runs at every start; the
+/// theme picker is hidden in Settings.
+pub fn wear_theme(settings: &mut crate::settings::Settings) {
+    match fastframe_theme::parse_palette::<Palette>(THEME_JSON) {
+        Ok(palette) => {
+            settings.custom_theme = Some(THEME_FILE.to_owned());
+            settings.custom_theme_cache = Some(crate::theme::CustomTheme {
+                filename: THEME_FILE.to_owned(),
+                palette,
+            });
+            settings.theme_pair = Default::default();
+        }
+        Err(error) => log::warn!("unable to read the built-in Yodie Land theme: {error}"),
+    }
+}
+
 /// Whether the Yodie Land look is on: its colour theme is the one picked
 /// and was read, so the art never shows over a palette it wasn't made for.
 pub fn active(app: &App) -> bool {
@@ -471,6 +489,274 @@ pub fn sidebar_logo(ui: &mut Ui, label: &str) -> Response {
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
+// ---------- the song's colour, for the lyrics and the smoke ----------
+
+/// How long the colour takes to change to the next song's.
+const SONG_COLOUR_SECONDS: f64 = 0.6;
+/// Covers greyer than this keep the theme's green.
+const SONG_COLOUR_MIN_SATURATION: f32 = 0.25;
+/// How light the colour is made, at least, so it reads on the dark view.
+const SONG_COLOUR_MIN_LUMINANCE: f32 = 0.3;
+
+/// The most colourful of a cover's colours, made bright enough to read on
+/// black, or `None` for a cover with no colour worth showing.
+fn vivid(palette: &[[u8; 3]]) -> Option<Color32> {
+    // In gamma space, as the eye sees it: linear values call mid tones dark.
+    use egui::ecolor::HsvaGamma as Hsva;
+    let best = palette
+        .iter()
+        .map(|&[r, g, b]| Hsva::from(Color32::from_rgb(r, g, b)))
+        // Near black or near white says little about the cover's colour.
+        .filter(|hsva| hsva.v > 0.15 && hsva.s >= SONG_COLOUR_MIN_SATURATION)
+        .max_by(|a, b| (a.s * a.v.sqrt()).total_cmp(&(b.s * b.v.sqrt())))?;
+    let mut colour = Hsva {
+        h: best.h,
+        // Saturated enough to stand apart from the white words still to come.
+        s: best.s.clamp(0.6, 0.85),
+        v: 1.0,
+        a: 1.0,
+    };
+    // Deep blues and purples stay dark at full value: wash them out a little
+    // until they read.
+    while luminance(Color32::from(colour)) < SONG_COLOUR_MIN_LUMINANCE && colour.s > 0.2 {
+        colour.s -= 0.05;
+    }
+    Some(Color32::from(colour))
+}
+
+/// Relative luminance, 0 for black to 1 for white.
+fn luminance(colour: Color32) -> f32 {
+    let rgba = egui::Rgba::from(colour);
+    0.2126 * rgba.r() + 0.7152 * rgba.g() + 0.0722 * rgba.b()
+}
+
+#[derive(Clone, Copy)]
+struct SongColourFade {
+    from: Color32,
+    to: Color32,
+    since: f64,
+}
+
+/// Yodie Land: the playing song's colour, from its cover, for the sung
+/// lyrics, their halo and the smoke; the theme's green while the cover has
+/// none. It fades to the next song's.
+pub fn song_colour(app: &mut App, ctx: &egui::Context) -> Color32 {
+    // The theme's own accent, even while the player bar wears the song's.
+    let green = ctx
+        .data(|data| data.get_temp::<Color32>(egui::Id::unique(THEME_ACCENT_ID)))
+        .unwrap_or(app.palette.accent);
+    if !active(app) {
+        return green;
+    }
+    let id = egui::Id::unique("yodie-song-colour");
+    // While the next cover's colours are read, the last colour stays, so
+    // nothing blinks green between songs.
+    let target = match app.lyrics_gradient_palette() {
+        Some(palette) => vivid(&palette).unwrap_or(green),
+        None => ctx
+            .data(|data| data.get_temp::<SongColourFade>(id))
+            .map_or(green, |fade| fade.to),
+    };
+    let time = ctx.input(|input| input.time);
+    let seconds = f64::from(crate::motion::seconds(ctx, SONG_COLOUR_SECONDS as f32));
+    let stored = ctx.data(|data| data.get_temp::<SongColourFade>(id));
+    let mut fade = stored.unwrap_or(SongColourFade {
+        from: target,
+        to: target,
+        since: time,
+    });
+    if stored.is_none() {
+        ctx.data_mut(|data| data.insert_temp(id, fade));
+    }
+    let shown = |fade: &SongColourFade| {
+        let t = if seconds <= 0.0 {
+            1.0
+        } else {
+            ((time - fade.since) / seconds).clamp(0.0, 1.0) as f32
+        };
+        let t = t * t * (3.0 - 2.0 * t);
+        Color32::from(egui::Rgba::from(fade.from) * (1.0 - t) + egui::Rgba::from(fade.to) * t)
+    };
+    if fade.to != target {
+        fade = SongColourFade {
+            from: shown(&fade),
+            to: target,
+            since: time,
+        };
+        ctx.data_mut(|data| data.insert_temp(id, fade));
+    }
+    if fade.from != fade.to && time - fade.since < seconds {
+        ctx.request_repaint();
+    }
+    shown(&fade)
+}
+
+/// Where the theme's own accent waits while the player bar wears the
+/// song's palette, so [`song_colour`] still falls back to it.
+const THEME_ACCENT_ID: &str = "yodie-theme-accent";
+
+/// Yodie Land: dresses the app in [`song_palette`] for the player bar's
+/// controls, so buttons that are on wear the song's colour. Returns the
+/// theme's palette for [`take_off_song_palette`].
+pub fn wear_song_palette(app: &mut App, ctx: &egui::Context) -> Palette {
+    let theme = app.palette;
+    app.palette = song_palette(app, ctx);
+    ctx.data_mut(|data| data.insert_temp(egui::Id::unique(THEME_ACCENT_ID), theme.accent));
+    theme
+}
+
+/// Yodie Land: puts the theme's palette back after [`wear_song_palette`].
+pub fn take_off_song_palette(app: &mut App, ctx: &egui::Context, theme: Palette) {
+    app.palette = theme;
+    ctx.data_mut(|data| data.remove::<Color32>(egui::Id::unique(THEME_ACCENT_ID)));
+}
+
+/// Yodie Land: the theme's palette with the song's colour as its accent,
+/// for the seek and volume sliders. Unchanged under other themes.
+pub fn song_palette(app: &mut App, ctx: &egui::Context) -> Palette {
+    let mut palette = app.palette;
+    if active(app) {
+        let colour = song_colour(app, ctx);
+        palette.accent = colour;
+        // A touch lighter while held, as the theme's hover green is.
+        palette.accent_hover = Color32::from(
+            egui::Rgba::from(colour) * 0.75 + egui::Rgba::from(Color32::WHITE) * 0.25,
+        );
+    }
+    palette
+}
+
+// ---------- polish: the player bar's glow, the playing row's leaf, empty pages ----------
+
+/// How strongly the song's colour rises from the player bar's bottom edge.
+const BAR_GLOW_ALPHA: f32 = 0.14;
+
+/// Yodie Land: a faint wash of `colour` rising from the bottom of `rect`,
+/// fading out before its top.
+pub fn bar_glow(painter: &egui::Painter, rect: Rect, colour: Color32) {
+    let mut mesh = egui::Mesh::default();
+    let foot = colour.gamma_multiply(BAR_GLOW_ALPHA);
+    let middle = colour.gamma_multiply(BAR_GLOW_ALPHA * 0.3);
+    let rows = [
+        (rect.bottom(), foot),
+        (rect.bottom() - rect.height() * 0.45, middle),
+        (rect.top(), Color32::TRANSPARENT),
+    ];
+    for (y, colour) in rows {
+        mesh.colored_vertex(pos2(rect.left(), y), colour);
+        mesh.colored_vertex(pos2(rect.right(), y), colour);
+    }
+    for row in 0..2u32 {
+        let at = row * 2;
+        mesh.add_triangle(at, at + 1, at + 3);
+        mesh.add_triangle(at, at + 3, at + 2);
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
+#[derive(Clone, Copy)]
+struct RowMarker {
+    colour: Color32,
+    beat: f32,
+}
+
+fn row_marker_id() -> Id {
+    Id::unique("yodie-row-marker")
+}
+
+/// Yodie Land: the song's colour and the beat, kept each frame for the
+/// playing row's leaf, which is drawn where the app is out of reach.
+pub fn publish_row_marker(ctx: &egui::Context, colour: Color32, beat: f32) {
+    ctx.data_mut(|data| {
+        data.insert_temp(
+            row_marker_id(),
+            RowMarker {
+                colour,
+                beat: beat.clamp(0.0, 1.0),
+            },
+        )
+    });
+}
+
+/// Yodie Land: the playing row's leaf, in the song's colour and pulsing
+/// with the beat, centred in `rect`. `false` when there is none to draw,
+/// and the caller draws its own marker.
+pub fn paint_row_marker(ui: &Ui, rect: Rect, size: f32) -> bool {
+    let Some(marker) = ui.ctx().data(|data| data.get_temp::<RowMarker>(row_marker_id())) else {
+        return false;
+    };
+    // Drawn from one size of the leaf, scaled: a new size each frame would
+    // draw the picture afresh each frame.
+    let shown = size * (0.85 + 0.35 * marker.beat);
+    crate::theme::Icon::Leaf
+        .image(marker.colour, size)
+        .paint_at(ui, Rect::from_center_size(rect.center(), egui::Vec2::splat(shown)));
+    true
+}
+
+/// Yodie Land: no leaf while the player bar isn't there to keep it current.
+pub fn clear_row_marker(ctx: &egui::Context) {
+    ctx.data_mut(|data| data.remove::<RowMarker>(row_marker_id()));
+}
+
+/// The lines empty pages may say under their message, one per page.
+const EMPTY_LINES: [&str; 4] = [
+    "Nothing but stars out here.",
+    "Quiet night in Yodie Land.",
+    "Even the spider's waiting.",
+    "Just smoke and stars for now.",
+];
+
+/// Yodie Land: a few twinkling stars round an empty page's icon, at the
+/// top of `rect`, and a short line under its message. `key` picks the line.
+pub fn empty_flourish(ui: &mut Ui, rect: Rect, key: &str, colour: Color32, line: bool) {
+    let ctx = ui.ctx().clone();
+    let still = crate::motion::reduced(&ctx);
+    let time = ctx.input(|input| input.time);
+    let centre = pos2(rect.center().x, rect.top() + 20.0);
+    let painter = ui.painter().clone();
+    let mut next = f64::INFINITY;
+    const PLACES: [(f32, f32, f32); 5] = [
+        (-54.0, -6.0, 3.0),
+        (-34.0, 26.0, 2.2),
+        (48.0, -14.0, 3.4),
+        (62.0, 18.0, 2.0),
+        (30.0, -26.0, 2.4),
+    ];
+    for (i, (dx, dy, radius)) in PLACES.into_iter().enumerate() {
+        let period = 2.6 + 1.3 * i as f64;
+        let (glow, wait) = if still {
+            (0.0, f64::INFINITY)
+        } else {
+            twinkle(time, period, period * 0.37 * i as f64)
+        };
+        next = next.min(wait);
+        let alpha = 70.0 + 150.0 * glow;
+        sparkle(
+            &painter,
+            centre + vec2(dx, dy),
+            radius * (1.0 + 0.6 * glow),
+            Color32::from_white_alpha(alpha as u8),
+        );
+    }
+    if !still {
+        ctx.request_repaint_after(twinkle_repaint(next));
+    }
+    if !line {
+        return;
+    }
+    let pick = key.bytes().fold(0usize, |sum, byte| sum.wrapping_add(byte as usize));
+    ui.add_space(6.0);
+    ui.vertical_centered(|ui| {
+        ui.label(
+            egui::RichText::new(EMPTY_LINES[pick % EMPTY_LINES.len()])
+                .italics()
+                .size(13.0)
+                .color(colour),
+        );
+    });
+}
+
 // ---------- the page's backdrop: web, spider and stars ----------
 
 /// How bright the web and the resting stars are: barely there.
@@ -478,12 +764,33 @@ const WEB_ALPHA: u8 = 26;
 const STAR_ALPHA: f32 = 34.0;
 /// The brightest a twinkle gets, so it is noticed.
 const TWINKLE_ALPHA: f32 = 220.0;
-const STARS: u32 = 28;
-/// One star in this many twinkles; the rest stay still. Few twinklers, each
-/// waiting 9 to 18 seconds between twinkles, leave most moments with none,
-/// and then the page needs no fast frames.
-const TWINKLERS_EVERY: u32 = 4;
 const TWINKLE_SECONDS: f64 = 1.1;
+
+/// How many stars a sky has, which of them twinkle, and how long each
+/// twinkler waits between twinkles, in seconds.
+#[derive(Clone, Copy)]
+struct Sky {
+    stars: u32,
+    /// One star in this many twinkles; the rest stay still.
+    twinklers_every: u32,
+    wait: (f64, f64),
+}
+
+/// Behind the pages: few twinklers, each waiting 9 to 18 seconds, leave most
+/// moments with none, and then the page needs no fast frames.
+const PAGE_SKY: Sky = Sky {
+    stars: 28,
+    twinklers_every: 4,
+    wait: (9.0, 18.0),
+};
+
+/// Yodie Land: the full-screen lyrics, a fuller sky with two or three
+/// twinkles at most moments. Its first stars sit where the pages' do.
+const LYRICS_SKY: Sky = Sky {
+    stars: 60,
+    twinklers_every: 3,
+    wait: (6.0, 12.0),
+};
 
 /// A small, stable pseudo-random number in 0..1 for `seed`, so every star
 /// keeps its place and rhythm from frame to frame.
@@ -499,11 +806,18 @@ fn noise(seed: u32) -> f32 {
 
 /// Where star `i` sits, as a fraction of the page, its size, and for a
 /// twinkler its period and phase in seconds.
-fn star(i: u32) -> (egui::Vec2, f32, Option<(f64, f64)>) {
-    let at = vec2(noise(i * 4 + 1), noise(i * 4 + 2));
+/// Scattered afresh for each `round`: the DJ's circle sends the stars back
+/// to new places. Round 0 is the sky as it first shows.
+fn star_in(sky: Sky, i: u32, round: u32) -> (egui::Vec2, f32, Option<(f64, f64)>) {
+    let shift = round.wrapping_mul(7919);
+    let at = vec2(
+        noise((i * 4 + 1).wrapping_add(shift)),
+        noise((i * 4 + 2).wrapping_add(shift)),
+    );
     let radius = 2.0 + 2.5 * noise(i * 4 + 3);
-    let twinkle = (i % TWINKLERS_EVERY == 0).then(|| {
-        let period = 9.0 + 9.0 * f64::from(noise(i * 4 + 4));
+    let twinkle = (i % sky.twinklers_every == 0).then(|| {
+        let (shortest, longest) = sky.wait;
+        let period = shortest + (longest - shortest) * f64::from(noise(i * 4 + 4));
         (period, period * f64::from(noise(i * 7 + 5)))
     });
     (at, radius, twinkle)
@@ -572,10 +886,17 @@ fn web(painter: &egui::Painter, corner: Pos2, radius: f32) -> Vec<Pos2> {
 
 /// Paints the stars over `rect` and returns how long until the next twinkle
 /// starts: 0 while one is under way, infinite when none will.
-fn paint_stars(painter: &egui::Painter, rect: Rect, time: f64, still: bool) -> f64 {
+fn paint_stars(
+    painter: &egui::Painter,
+    sky: Sky,
+    rect: Rect,
+    time: f64,
+    still: bool,
+    round: u32,
+) -> f64 {
     let mut next_twinkle = f64::INFINITY;
-    for i in 0..STARS {
-        let (at, radius, rhythm) = star(i);
+    for i in 0..sky.stars {
+        let (at, radius, rhythm) = star_in(sky, i, round);
         let at = rect.min + at * rect.size();
         let (glow, wait) = match rhythm {
             Some((period, phase)) if !still => twinkle(time, period, phase),
@@ -593,6 +914,86 @@ fn paint_stars(painter: &egui::Painter, rect: Rect, time: f64, still: bool) -> f
     next_twinkle
 }
 
+/// Yodie Land: a shooting star crosses the sky every 5 to 10 seconds: one
+/// in each 7.5 s slot, starting somewhere in its first 2.5 s.
+const SHOOTING_SLOT: f64 = 7.5;
+const SHOOTING_SPREAD: f64 = 2.5;
+/// How long one takes to cross.
+const SHOOTING_SECONDS: f64 = 0.8;
+/// How bright its head gets at most, and how long its tail is.
+const SHOOTING_ALPHA: f32 = 200.0;
+const SHOOTING_TAIL: f32 = 110.0;
+/// Frames while one flies, for a smooth streak.
+const SHOOTING_FRAME: Duration = Duration::from_millis(16);
+
+/// When the shooting star of slot `slot` starts, in seconds.
+fn shooting_start(slot: f64) -> f64 {
+    slot * SHOOTING_SLOT + SHOOTING_SPREAD * f64::from(noise(slot as u32 * 3 + 11))
+}
+
+/// Paints the shooting star in flight over `rect`, if one is, and returns
+/// how long until the next starts: 0 while one flies.
+fn paint_shooting_star(painter: &egui::Painter, rect: Rect, time: f64, still: bool) -> f64 {
+    if still || rect.width() < 1.0 || rect.height() < 1.0 {
+        return f64::INFINITY;
+    }
+    let slot = (time / SHOOTING_SLOT).floor().max(0.0);
+    let start = shooting_start(slot);
+    let into = time - start;
+    if !(0.0..SHOOTING_SECONDS).contains(&into) {
+        let next = if into < 0.0 {
+            start
+        } else {
+            shooting_start(slot + 1.0)
+        };
+        return (next - time).max(0.0);
+    }
+    let seed = slot as u32;
+    // From the upper right part of the sky, falling down and to the left.
+    let from = rect.min
+        + vec2(
+            (0.35 + 0.6 * noise(seed * 5 + 1)) * rect.width(),
+            0.45 * noise(seed * 5 + 2) * rect.height(),
+        );
+    let angle = (18.0 + 20.0 * noise(seed * 5 + 3)).to_radians();
+    let direction = vec2(-angle.cos(), angle.sin());
+    let travel = 0.35 * rect.width().min(rect.height() * 1.6);
+    let u = (into / SHOOTING_SECONDS) as f32;
+    // Quick at first, slowing as it burns out; brightest midway.
+    let gone = 1.0 - (1.0 - u) * (1.0 - u);
+    let shine = (std::f32::consts::PI * u).sin();
+    let head = from + direction * travel * gone;
+    let tail = SHOOTING_TAIL * (0.4 + 0.6 * shine);
+    const PIECES: usize = 10;
+    for piece in 0..PIECES {
+        let near = piece as f32 / PIECES as f32;
+        let far = (piece + 1) as f32 / PIECES as f32;
+        let fade = (1.0 - near) * (1.0 - near);
+        let alpha = (SHOOTING_ALPHA * shine * fade) as u8;
+        painter.line_segment(
+            [head - direction * tail * near, head - direction * tail * far],
+            Stroke::new(0.4 + 1.4 * (1.0 - near), Color32::from_white_alpha(alpha)),
+        );
+    }
+    sparkle(
+        painter,
+        head,
+        2.5 + 1.5 * shine,
+        Color32::from_white_alpha((SHOOTING_ALPHA * shine) as u8),
+    );
+    0.0
+}
+
+/// The next frame the sky needs: smooth while a shooting star flies,
+/// otherwise as `twinkle_repaint` says, or when the next star starts.
+fn sky_repaint(next_twinkle: f64, next_shooting: f64) -> Duration {
+    if next_shooting == 0.0 {
+        SHOOTING_FRAME
+    } else {
+        twinkle_repaint(next_twinkle).min(Duration::from_secs_f64(next_shooting.min(60.0)))
+    }
+}
+
 /// Frames for the twinkles alone: 20 a second during one, and otherwise
 /// none until the next starts.
 fn twinkle_repaint(next_twinkle: f64) -> Duration {
@@ -607,13 +1008,206 @@ fn twinkle_repaint(next_twinkle: f64) -> Duration {
 
 /// Yodie Land: just the twinkling stars over `rect`, for the full-screen
 /// lyrics, where the web and spider would crowd the words.
-pub fn starfield(ui: &Ui, rect: Rect) {
+/// While the DJ talks, `gather` (0 to 1, from [`dj_gather`]) draws the
+/// stars into a circle over a darkened sky, pulsing with its voice
+/// (`pulse`, 0 to 1); after, they scatter to new places and twinkle on.
+pub fn starfield(ui: &Ui, rect: Rect, gather: f32, pulse: f32) {
     let ctx = ui.ctx();
     let still = crate::motion::reduced(ctx);
     let time = ctx.input(|input| input.time);
-    let next_twinkle = paint_stars(&ui.painter().with_clip_rect(rect), rect, time, still);
+    let painter = ui.painter().with_clip_rect(rect);
+    let round = star_round(ctx, gather);
+    if gather > 0.0 {
+        gathered_stars(ui, &painter, rect, time, still, gather, pulse, round);
+        return;
+    }
+    let next_twinkle = paint_stars(&painter, LYRICS_SKY, rect, time, still, round.now);
+    let next_shooting = paint_shooting_star(&painter, rect, time, still);
     if !still {
-        ctx.request_repaint_after(twinkle_repaint(next_twinkle));
+        ctx.request_repaint_after(sky_repaint(next_twinkle, next_shooting));
+    }
+}
+
+/// The sky as it first shows, for the tests.
+#[cfg(test)]
+fn star(sky: Sky, i: u32) -> (egui::Vec2, f32, Option<(f64, f64)>) {
+    star_in(sky, i, 0)
+}
+
+// ---------- the DJ's circle of stars ----------
+
+/// How long the stars take to gather into the circle, and to scatter.
+const DJ_GATHER_SECONDS: f32 = 1.6;
+/// How dark the sky goes behind the circle: mostly, the page still faint.
+const DJ_DIM: f32 = 0.7;
+/// How many sparkles trail each moving star, and how far apart they are,
+/// in points.
+const DJ_TRAIL: u32 = 5;
+const DJ_TRAIL_STEP: f32 = 9.0;
+/// One slow turn of the circle, in seconds.
+const DJ_TURN_SECONDS: f32 = 90.0;
+
+/// Yodie Land: where the circle of stars goes, round the full-screen cover.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StarCircle {
+    pub centre: Pos2,
+    pub radius: f32,
+}
+
+fn star_circle_id() -> Id {
+    Id::unique("yodie-dj-circle")
+}
+
+/// Yodie Land: where the cover sits this frame, for the stars to circle.
+pub fn place_star_circle(ctx: &egui::Context, circle: StarCircle) {
+    ctx.data_mut(|data| data.insert_temp(star_circle_id(), circle));
+}
+
+/// Yodie Land: how far the stars have gathered for the DJ, 0 to 1, moving
+/// over [`DJ_GATHER_SECONDS`] each way; at once under reduced motion.
+pub fn dj_gather(ctx: &egui::Context, talking: bool) -> f32 {
+    let seconds = if crate::motion::reduced(ctx) {
+        0.0
+    } else {
+        DJ_GATHER_SECONDS
+    };
+    ctx.animate_bool_with_time(Id::unique("yodie-dj-gather"), talking, seconds)
+}
+
+/// Yodie Land: how loud the DJ is now, 0 to 1, rising fast and settling
+/// slowly; a calm breath when the sound can't be heard here.
+pub fn voice_pulse(app: &App, ctx: &egui::Context) -> f32 {
+    let id = Id::unique("yodie-dj-voice");
+    let prev = ctx.data(|data| data.get_temp::<f32>(id)).unwrap_or(0.0);
+    let target = if crate::motion::reduced(ctx) {
+        0.0
+    } else if app.soloist_audio && app.targets_own_soloist() {
+        let samples = app.winamp.tap.window(1024, app.visualizer_lag());
+        let energy = samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32;
+        (energy.sqrt() * 5.0).clamp(0.0, 1.0)
+    } else {
+        let t = ctx.input(|input| input.time) as f32;
+        0.35 * (0.5 + 0.5 * (t * std::f32::consts::TAU / 1.6).sin())
+    };
+    let rate = if target > prev { 0.45 } else { 0.1 };
+    let level = prev + (target - prev) * rate;
+    ctx.data_mut(|data| data.insert_temp(id, level));
+    level
+}
+
+/// Which scattering of the stars shows, and which way they are moving.
+#[derive(Clone, Copy, Debug, Default)]
+struct StarRound {
+    /// The places the stars sit, or are heading back to.
+    now: u32,
+    /// Whether they are all in the circle, so the next scatter is new.
+    full: bool,
+    /// Last frame's gathering, to tell coming from going.
+    last: f32,
+}
+
+/// The stars' round this frame. Once they have all reached the circle, the
+/// places they scatter back to are new ones.
+fn star_round(ctx: &egui::Context, gather: f32) -> StarRound {
+    let id = Id::unique("yodie-dj-round");
+    let mut round = ctx.data(|data| data.get_temp::<StarRound>(id)).unwrap_or_default();
+    let last = round.last;
+    if gather >= 1.0 && !round.full {
+        round.now = round.now.wrapping_add(1);
+        round.full = true;
+    } else if gather < 1.0 {
+        round.full = false;
+    }
+    round.last = gather;
+    ctx.data_mut(|data| data.insert_temp(id, round));
+    StarRound { last, ..round }
+}
+
+/// Gentle at both ends.
+fn smooth(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// The stars on their way to, in, or back from the DJ's circle, each with
+/// sparkles trailing it while it moves.
+#[allow(clippy::too_many_arguments)]
+fn gathered_stars(
+    ui: &Ui,
+    painter: &egui::Painter,
+    rect: Rect,
+    time: f64,
+    still: bool,
+    gather: f32,
+    pulse: f32,
+    round: StarRound,
+) {
+    let ctx = ui.ctx();
+    let eased = smooth(gather);
+    painter.rect_filled(
+        rect,
+        0.0,
+        Color32::from_black_alpha((255.0 * DJ_DIM * eased) as u8),
+    );
+    let circle = ctx
+        .data(|data| data.get_temp::<StarCircle>(star_circle_id()))
+        .filter(|circle| rect.contains(circle.centre))
+        .unwrap_or(StarCircle {
+            centre: rect.center(),
+            radius: rect.width().min(rect.height()) * 0.35,
+        });
+    let radius = circle.radius * (1.0 + 0.09 * pulse);
+    let turn = if still {
+        0.0
+    } else {
+        (time as f32 / DJ_TURN_SECONDS).fract() * std::f32::consts::TAU
+    };
+    // Behind the stars as they move: coming, the trail is the way they came.
+    let moving = if gather > round.last {
+        -1.0
+    } else if gather < round.last {
+        1.0
+    } else {
+        0.0
+    };
+    let stars = LYRICS_SKY.stars;
+    for i in 0..stars {
+        let (home, size, _) = star_in(LYRICS_SKY, i, round.now);
+        let home = rect.min + home * rect.size();
+        let angle = i as f32 / stars as f32 * std::f32::consts::TAU + turn;
+        let spot = circle.centre + radius * vec2(angle.cos(), angle.sin());
+        let at = home.lerp(spot, eased);
+        if moving != 0.0 && gather > 0.0 && gather < 1.0 {
+            // Evenly spaced back along the way it came.
+            let behind = if moving < 0.0 { home - spot } else { spot - home }.normalized();
+            for k in 1..=DJ_TRAIL {
+                let fade = 1.0 - k as f32 / (DJ_TRAIL + 1) as f32;
+                let jitter = vec2(noise(i * 31 + k) - 0.5, noise(i * 37 + k) - 0.5) * 4.0;
+                sparkle(
+                    painter,
+                    at + behind * DJ_TRAIL_STEP * k as f32 + jitter,
+                    size * 0.9 * fade,
+                    Color32::from_white_alpha((200.0 * fade) as u8),
+                );
+            }
+        }
+        let glow = eased * (0.4 + 0.6 * pulse);
+        let alpha = STAR_ALPHA + (TWINKLE_ALPHA - STAR_ALPHA) * glow;
+        sparkle(
+            painter,
+            at,
+            size * (1.0 + 0.6 * glow),
+            Color32::from_white_alpha(alpha as u8),
+        );
+    }
+    // Every frame while they move; gathered, thirty a second for the
+    // pulse and the slow turn.
+    if !still {
+        if gather < 1.0 {
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
     }
 }
 
@@ -628,7 +1222,8 @@ pub fn backdrop(ui: &Ui, rect: Rect) {
     // Behind another window, the spider rests; the twinkles go on.
     let focused = ctx.input(|input| input.viewport().focused).unwrap_or(true);
 
-    let next_twinkle = paint_stars(&painter, rect, time, still);
+    let next_twinkle = paint_stars(&painter, PAGE_SKY, rect, time, still, 0);
+    let next_shooting = paint_shooting_star(&painter, rect, time, still);
 
     let radius = (rect.width().min(rect.height()) * 0.42).clamp(120.0, 300.0);
     let knots = web(&painter, rect.right_top(), radius);
@@ -658,7 +1253,7 @@ pub fn backdrop(ui: &Ui, rect: Rect) {
     if still {
         return;
     }
-    let until_twinkle = twinkle_repaint(next_twinkle);
+    let until_twinkle = sky_repaint(next_twinkle, next_shooting);
     let next = if swaying {
         Duration::from_millis(100).min(until_twinkle)
     } else {
@@ -778,9 +1373,179 @@ pub fn smoke(
     painter.add(Shape::mesh(mesh));
 }
 
+// Yodie Land: smoke streaming out from the full-screen lyrics' round cover.
+
+/// How many puffs stream from the cover at once.
+const RING_PUFFS: u32 = 120;
+/// The shortest and longest time a puff takes to drift out and fade.
+const RING_SECONDS: (f32, f32) = (3.0, 5.5);
+/// How strongly a puff's middle shows at its densest: faint, behind words.
+const RING_ALPHA: f32 = 0.24;
+/// How strongly the glow hugging the cover swells with the bass.
+const RING_GLOW_ALPHA: f32 = 0.4;
+
+/// Where ring puff `index` is at `time` (seconds), as its middle, its radius
+/// and its strength from 0 to 1, for a cover of `radius` round `centre`.
+/// Each is born at the cover's edge in a place of its own and drifts
+/// outwards as much as `reach` past the edge, growing, curling a little and
+/// rising as smoke does. The bass sits at the bottom and the highs at the
+/// top, mirrored left and right; a louder band sends its puffs thicker and
+/// further, and wakes more of them. With `lean` at 1 the smoke reaches
+/// furthest to the right, towards the lyrics, and less than half as far to
+/// the left; at 0 it reaches as far all round.
+fn ring_puff(
+    index: u32,
+    time: f64,
+    levels: &[f32],
+    centre: Pos2,
+    radius: f32,
+    reach: f32,
+    lean: f32,
+) -> (Pos2, f32, f32) {
+    let seconds = RING_SECONDS.0 + (RING_SECONDS.1 - RING_SECONDS.0) * noise(index * 5 + 3);
+    let phase = noise(index * 5 + 4);
+    let age = (time / f64::from(seconds) + f64::from(phase)).max(0.0);
+    let life = age.fract() as f32;
+    let born = age.floor() as u32;
+    let seed = index
+        .wrapping_mul(1543)
+        .wrapping_add(born.wrapping_mul(6151));
+    let around = noise(seed);
+    // 0 at the bottom of the cover, 1 at its top, the same on both sides.
+    let height = 1.0 - (around * 2.0 - 1.0).abs();
+    let band = ((height * levels.len() as f32) as usize).min(levels.len().saturating_sub(1));
+    let level = levels.get(band).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+
+    let curl = (noise(seed.wrapping_add(1)) - 0.5) * 0.6 * life;
+    let angle = around * std::f32::consts::TAU + std::f32::consts::FRAC_PI_2 + curl;
+    let towards_words = 1.0 - lean * 0.6 * (1.0 - angle.cos()) / 2.0;
+    let out = life.powf(0.8) * reach * towards_words * (0.55 + 0.45 * level);
+    let rise = life * life * radius * 0.25;
+    let size = radius * (0.06 + 0.22 * life);
+    let middle = centre + vec2(angle.cos(), angle.sin()) * (radius + out) - vec2(0.0, rise);
+    let fade_in = (life / 0.12).min(1.0);
+    let awake = ((0.3 + 1.3 * level - noise(index * 5 + 2)) / 0.2).clamp(0.0, 1.0);
+    let strength = fade_in * (1.0 - life).powf(1.5) * level.sqrt() * awake;
+    (middle, size * (0.85 + 0.3 * level), strength)
+}
+
+/// Smoke streaming out all round the cover of `radius` at `centre`, in
+/// `colour`, as far as `reach` past its edge (leaning right by `lean`, as
+/// `ring_puff` says), over a glow hugging the cover that swells with the
+/// bass. `time` stands still when less motion is asked for, so the puffs
+/// hold their places and only thicken and thin. Returned as one shape for
+/// the caller to place under everything but the backdrop.
+#[allow(clippy::too_many_arguments)]
+pub fn smoke_ring(
+    centre: Pos2,
+    radius: f32,
+    reach: f32,
+    lean: f32,
+    levels: &[f32],
+    time: f64,
+    colour: Color32,
+) -> Shape {
+    let mut mesh = egui::Mesh::default();
+    let low = (levels.len() / 8).max(1);
+    let bass = levels.iter().take(low).sum::<f32>() / low as f32;
+    let glow = colour.gamma_multiply((RING_GLOW_ALPHA * bass * bass).min(1.0));
+    if glow.a() > 0 {
+        const SIDES: u32 = 64;
+        let outer = radius * (1.15 + 0.15 * bass);
+        for side in 0..SIDES {
+            let angle = side as f32 / SIDES as f32 * std::f32::consts::TAU;
+            let along = vec2(angle.cos(), angle.sin());
+            mesh.colored_vertex(centre + along * radius * 0.98, glow);
+            mesh.colored_vertex(centre + along * outer, Color32::TRANSPARENT);
+        }
+        for side in 0..SIDES {
+            let (a, b) = (2 * side, 2 * ((side + 1) % SIDES));
+            mesh.add_triangle(a, a + 1, b + 1);
+            mesh.add_triangle(a, b + 1, b);
+        }
+    }
+    for index in 0..RING_PUFFS {
+        let (middle, size, thickness) =
+            ring_puff(index, time, levels, centre, radius, reach, lean);
+        if thickness > 0.01 {
+            let alpha = (RING_ALPHA * thickness).min(1.0);
+            blob(&mut mesh, middle, size, colour.gamma_multiply(alpha));
+        }
+    }
+    Shape::mesh(mesh)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each scatter after the DJ's circle puts the stars somewhere new, and
+    /// the first is the sky as it always was.
+    #[test]
+    fn the_stars_scatter_somewhere_new_after_the_dj() {
+        assert_eq!(star_in(LYRICS_SKY, 5, 0).0, star(LYRICS_SKY, 5).0);
+        assert_ne!(star_in(LYRICS_SKY, 5, 1).0, star(LYRICS_SKY, 5).0);
+        let ctx = egui::Context::default();
+        assert_eq!(star_round(&ctx, 0.5).now, 0);
+        assert_eq!(star_round(&ctx, 1.0).now, 1, "all in the circle: new places");
+        assert_eq!(star_round(&ctx, 1.0).now, 1, "once per gathering");
+        assert_eq!(star_round(&ctx, 0.2).now, 1);
+    }
+
+    /// The playing row's leaf waits for the player bar to say the colour.
+    #[test]
+    fn the_row_leaf_is_drawn_once_the_colour_is_known() {
+        let ctx = egui::Context::default();
+        let mut drawn = Vec::new();
+        for publish in [false, true] {
+            if publish {
+                publish_row_marker(&ctx, Color32::RED, 0.5);
+            }
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let rect = Rect::from_min_size(Pos2::ZERO, vec2(20.0, 20.0));
+                drawn.push(paint_row_marker(ui, rect, 16.0));
+            });
+        }
+        assert_eq!(drawn, [false, true]);
+    }
+
+    /// A grey cover keeps the green; a coloured one gives a colour bright
+    /// enough to read on black, even a deep blue.
+    #[test]
+    fn the_song_colour_reads_on_black_and_skips_grey_covers() {
+        assert_eq!(vivid(&[[128, 128, 128], [20, 20, 20], [240, 240, 240]]), None);
+        assert_eq!(vivid(&[]), None);
+        for cover in [[10, 20, 140], [120, 10, 10], [200, 180, 30], [60, 0, 90]] {
+            let colour = vivid(&[[90, 90, 90], cover]).expect("a coloured cover");
+            assert!(
+                luminance(colour) >= SONG_COLOUR_MIN_LUMINANCE,
+                "{cover:?} gave {colour:?}"
+            );
+        }
+        // The most colourful of the cover's colours wins.
+        let red = vivid(&[[120, 110, 100], [220, 20, 20]]).unwrap();
+        assert!(red.r() > red.g() && red.r() > red.b(), "{red:?}");
+    }
+
+    /// One shooting star every 5 to 10 seconds, none under reduced motion.
+    #[test]
+    fn shooting_stars_come_every_five_to_ten_seconds() {
+        let mut starts: Vec<f64> = (0..200).map(|slot| shooting_start(slot as f64)).collect();
+        starts.sort_by(f64::total_cmp);
+        for pair in starts.windows(2) {
+            let gap = pair[1] - pair[0];
+            assert!((5.0..=10.0).contains(&gap), "gap {gap}");
+        }
+        let ctx = egui::Context::default();
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0));
+        let painter = egui::Painter::new(ctx, egui::LayerId::background(), rect);
+        let flying = shooting_start(3.0) + SHOOTING_SECONDS / 2.0;
+        assert_eq!(paint_shooting_star(&painter, rect, flying, false), 0.0);
+        assert_eq!(paint_shooting_star(&painter, rect, flying, true), f64::INFINITY);
+        let after = shooting_start(3.0) + SHOOTING_SECONDS + 0.1;
+        let wait = paint_shooting_star(&painter, rect, after, false);
+        assert!((wait - (shooting_start(4.0) - after)).abs() < 1e-9, "{wait}");
+    }
 
     #[test]
     fn the_theme_is_added_once_and_never_overwritten() {
@@ -885,10 +1650,75 @@ mod tests {
 
     #[test]
     fn stars_stay_on_the_page() {
-        for i in 0..STARS {
-            let (at, radius, _) = star(i);
-            assert!((0.0..1.0).contains(&at.x) && (0.0..1.0).contains(&at.y));
-            assert!(radius > 0.0);
+        for sky in [PAGE_SKY, LYRICS_SKY] {
+            for i in 0..sky.stars {
+                let (at, radius, rhythm) = star(sky, i);
+                assert!((0.0..1.0).contains(&at.x) && (0.0..1.0).contains(&at.y));
+                assert!(radius > 0.0);
+                if let Some((period, phase)) = rhythm {
+                    assert!((sky.wait.0..=sky.wait.1).contains(&period));
+                    assert!((0.0..period).contains(&phase));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_cover_smoke_streams_out_with_the_music_and_rests_in_silence() {
+        let centre = pos2(400.0, 400.0);
+        let (radius, reach) = (200.0, 500.0);
+        let quiet = [0.0_f32; 75];
+        let loud = [0.9_f32; 75];
+        let mut seen = 0;
+        for index in 0..RING_PUFFS {
+            for step in 0..40 {
+                let time = f64::from(step) * 0.37;
+                let lean = if index % 2 == 0 { 0.0 } else { 1.0 };
+                let (_, _, silent) =
+                    ring_puff(index, time, &quiet, centre, radius, reach, lean);
+                assert_eq!(silent, 0.0);
+                let (middle, size, strength) =
+                    ring_puff(index, time, &loud, centre, radius, reach, lean);
+                assert!((0.0..=1.0).contains(&strength) && size > 0.0);
+                // Born at the edge, it only drifts outwards and a little up,
+                // never further than its reach.
+                let away = (middle - centre).length();
+                assert!(away >= radius * 0.74 && away <= radius + reach + radius * 0.26);
+                if strength > 0.01 {
+                    seen += 1;
+                }
+            }
+        }
+        assert!(seen > 0, "loud music shows smoke");
+    }
+
+    #[test]
+    fn the_bass_smokes_at_the_bottom_of_the_cover() {
+        // Only the lowest band is loud: its puffs leave the lower half.
+        let mut bass = [0.0_f32; 75];
+        bass[0] = 1.0;
+        let centre = pos2(0.0, 0.0);
+        let (mut below, mut above) = (0, 0);
+        for index in 0..RING_PUFFS {
+            for step in 0..40 {
+                let (middle, _, strength) =
+                    ring_puff(index, f64::from(step) * 0.41, &bass, centre, 100.0, 300.0, 0.0);
+                if strength > 0.01 {
+                    if middle.y > 0.0 { below += 1 } else { above += 1 }
+                }
+            }
+        }
+        assert!(below > 0 && above == 0, "bass below {below}, above {above}");
+    }
+
+    #[test]
+    fn the_lyrics_sky_is_fuller_and_twinkles_more() {
+        let twinklers = |sky: Sky| (0..sky.stars).filter(|&i| star(sky, i).2.is_some()).count();
+        assert!(LYRICS_SKY.stars > PAGE_SKY.stars);
+        assert!(twinklers(LYRICS_SKY) > twinklers(PAGE_SKY) * 2);
+        // The pages' stars keep their places in the fuller sky.
+        for i in 0..PAGE_SKY.stars {
+            assert_eq!(star(PAGE_SKY, i).0, star(LYRICS_SKY, i).0);
         }
     }
 }

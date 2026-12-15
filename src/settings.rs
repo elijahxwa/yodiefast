@@ -268,6 +268,10 @@ pub struct Settings {
     pub soloist_quality: Option<u8>,
     /// Let Soloist normalize the volume of each song.
     pub soloist_normalize: bool,
+    /// Yodie Land: let Soloist blend the end of each song into the next.
+    pub soloist_crossfade: bool,
+    /// Yodie Land: how many seconds the songs overlap, 1 to 12.
+    pub soloist_crossfade_seconds: u8,
     /// The Spotify Connect name other devices see.
     pub device_name: String,
     /// 96, 160, or 320 kbps.
@@ -508,6 +512,8 @@ impl Default for Settings {
             soloist_enabled: false,
             soloist_quality: None,
             soloist_normalize: true,
+            soloist_crossfade: false,
+            soloist_crossfade_seconds: 5,
             device_name: "Spotifast".to_string(),
             bitrate: 320,
             normalisation: false,
@@ -562,7 +568,8 @@ impl Default for Settings {
             zoom: 1.0,
             winamp_window: false,
             winamp_show_taskbar: true,
-            custom_titlebar: false,
+            // Yodie Land: the app's own black title bar, not the desktop's.
+            custom_titlebar: true,
             // New installs open the mini player in our own wide skin; a file
             // that says null keeps the classic one it chose.
             skin: Some(crate::skin::WIDE.into()),

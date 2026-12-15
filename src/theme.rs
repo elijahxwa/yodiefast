@@ -508,6 +508,8 @@ fastframe_icons::icons! {
         House => "house",
         Info => lucide "info",
         Laptop => "laptop",
+        // Yodie Land: the hemp leaf, for Yodie Mix.
+        Leaf => "leaf",
         Library => "library",
         LayoutGrid => "layout-grid",
         LayoutList => "layout-list",

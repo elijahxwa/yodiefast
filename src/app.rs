@@ -292,6 +292,39 @@ pub struct NowPlaying {
     pub resuming: bool,
 }
 
+impl NowPlaying {
+    /// Yodie Land: a song shown before it plays, as the one the DJ
+    /// introduces when nothing else is on show.
+    pub fn upcoming(uri: &str, title: &str, subtitle: &str, art: Option<String>) -> Self {
+        Self {
+            local: false,
+            device_name: None,
+            device_kind: None,
+            uri: uri.to_owned(),
+            id: uri.rsplit(':').next().map(str::to_owned),
+            title: title.to_owned(),
+            artists: Vec::new(),
+            subtitle: subtitle.to_owned(),
+            album_name: String::new(),
+            album_id: None,
+            show_id: None,
+            art_url: art,
+            art_small: None,
+            duration_ms: 0,
+            position_ms: 0,
+            playing: false,
+            loading: false,
+            shuffle: false,
+            repeat: RepeatMode::default(),
+            volume_percent: 0,
+            can_control: false,
+            can_set_volume: false,
+            is_episode: false,
+            resuming: false,
+        }
+    }
+}
+
 /// What Soloist's state does to the window: see `App::soloist_view`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SoloistView {
@@ -304,6 +337,32 @@ pub enum SoloistView {
 pub enum Target {
     Local,
     Remote(Option<String>),
+}
+
+/// Yodie Land: the artist Yodie Mix plays: FULCRUM.
+const YODIE_MIX_ARTIST: &str = "6nbidWb6qovzknhOdeExt7";
+/// His albums and singles, and other artists' releases he is on.
+const YODIE_MIX_GROUPS: &str = "album,single,appears_on";
+/// A gathering that has heard nothing for this long has stalled.
+const YODIE_MIX_PATIENCE: Duration = Duration::from_secs(60);
+
+/// Yodie Land: FULCRUM's songs being gathered for Yodie Mix, release by
+/// release, before they are shuffled and played.
+#[derive(Debug)]
+struct YodieMixGathering {
+    /// The next page of releases still to read.
+    releases_at: Option<u32>,
+    /// Releases asked for so far, so one is never read twice.
+    releases: HashSet<String>,
+    /// Song lists in flight: request serial, release id, offset.
+    pages: HashMap<u64, (String, u32)>,
+    songs: Vec<String>,
+    seen: HashSet<String>,
+    /// Releases whose songs could not be read: the mix is played but not
+    /// kept, so the next click gathers again.
+    missed: u32,
+    /// When anything last arrived.
+    heard: Instant,
 }
 
 struct PendingAlbumQueue {
@@ -566,6 +625,14 @@ pub struct App {
     pub soloist_device_id: Option<String>,
     pub soloist_update: Option<String>,
     soloist_select: bool,
+    /// Yodie Land: the built-in player holds songs from the local files
+    /// folder, lent it while Soloist stays the chosen player. Soloist
+    /// cannot read files on this computer.
+    local_files_on_built_in: bool,
+    /// Yodie Land: FULCRUM's songs while Yodie Mix gathers them.
+    yodie_mix: Option<YodieMixGathering>,
+    /// Yodie Land: the songs gathered last, kept for the next click.
+    yodie_mix_songs: Vec<String>,
     /// When `soloist_status` last became what it is now.
     pub(crate) soloist_status_at: Instant,
     /// The app has opened since sign-in, so the loading screen stays away.
@@ -814,6 +881,13 @@ pub struct App {
     /// The mode to return the window to when the app closed in
     /// fullscreen lyrics.
     session_lyrics_fullscreen_from: Option<crate::settings::WindowMode>,
+    /// Yodie Land: until when a new main window is watched for a full screen
+    /// eframe restored. Not in `attach`, which runs before the window reports
+    /// anything, and not only the first frame: on Windows the restored full
+    /// screen shows up in the window's report a few frames later.
+    window_mode_watch: Option<std::time::Instant>,
+    /// Yodie Land: frames left to keep asking a restored full screen to end.
+    leaving_restored_full_screen: u8,
     /// Where the open dialog drew itself, so its own layout can be held
     /// to the window it has to fit inside.
     pub dialog_rect: Option<egui::Rect>,
@@ -1027,6 +1101,9 @@ pub struct App {
     pub winamp: crate::winamp::WinampState,
     /// The spectrum behind the player bar, when that is chosen.
     pub player_bar_analyser: crate::vis::WideAnalyser,
+    /// Yodie Land: the full-screen lyrics' smoke reads the music on its
+    /// own, so the player bar's bars keep their own falls.
+    pub lyrics_smoke_analyser: crate::vis::WideAnalyser,
     /// The window's pixels per point when it last drew, so artwork chosen
     /// away from the drawing code fits the display it lands on.
     pub pixels_per_point: f32,
@@ -1128,6 +1205,13 @@ const TRAY_WAIT: Duration = Duration::from_secs(30);
 /// screen on purpose.
 const STARTS_WINDOWED: bool =
     cfg!(windows) || (cfg!(target_os = "linux") && !cfg!(feature = "demo"));
+
+/// Yodie Land: how many frames a restored full screen is asked to end.
+const LEAVE_FULL_SCREEN_TRIES: u8 = 120;
+
+/// Yodie Land: how long a new main window is watched for a restored full
+/// screen. Windows reports it a few frames after the first.
+const WINDOW_MODE_WATCH: Duration = Duration::from_secs(5);
 
 /// How long a returning listener may see the loading screen for one step of
 /// Soloist's start. Past this the app opens and a banner carries on.
@@ -1403,6 +1487,9 @@ impl App {
             soloist_device_id: None,
             soloist_update: None,
             soloist_select: false,
+            local_files_on_built_in: false,
+            yodie_mix: None,
+            yodie_mix_songs: Vec::new(),
             soloist_status_at: Instant::now(),
             soloist_settled: false,
             soloist_retry_at: None,
@@ -1558,6 +1645,8 @@ impl App {
                 maximized: session.window_maximized,
             },
             session_lyrics_fullscreen_from: session.lyrics_fullscreen_from,
+            window_mode_watch: None,
+            leaving_restored_full_screen: 0,
             dialog_rect: None,
             milkdrop_pos: session.milkdrop_pos,
             #[cfg(feature = "milkdrop")]
@@ -1664,6 +1753,7 @@ impl App {
             held_update: None,
             winamp: crate::winamp::WinampState::new(session.winamp_pos, tap, eq),
             player_bar_analyser: crate::vis::WideAnalyser::default(),
+            lyrics_smoke_analyser: crate::vis::WideAnalyser::default(),
             pixels_per_point: 1.0,
         };
         app.local.volume = app.settings.volume;
@@ -1734,9 +1824,12 @@ impl App {
         // was an ordinary window: on Windows only fullscreen lyrics make the
         // frameless window full screen, and on Linux a compositor's would
         // come back with no title bar and nothing in the app to leave it
-        // (#1127).
-        let lyrics_left = self.session_lyrics_fullscreen_from.take();
+        // (#1127). Yodie Land: the window reports its mode only in the
+        // frames after this, so `settle_restored_window` watches for it there.
+        self.window_mode_watch = None;
+        self.leaving_restored_full_screen = 0;
         if self.settings.winamp_window {
+            self.session_lyrics_fullscreen_from = None;
             // The mini player sizes itself; the big window's geometry
             // waits here for its return. eframe may have restored the big
             // window's fullscreen/maximized state before creating this one.
@@ -1750,18 +1843,73 @@ impl App {
             }
             return;
         }
-        let restored_full_screen = ctx.input(|input| input.viewport().fullscreen.unwrap_or(false));
-        let lyrics_left = lyrics_left.or_else(|| {
-            (STARTS_WINDOWED && restored_full_screen).then(crate::settings::WindowMode::default)
-        });
-        if let Some(mode) = lyrics_left
-            && restored_full_screen
-        {
+        self.window_mode_watch = Some(std::time::Instant::now() + WINDOW_MODE_WATCH);
+        self.settle_restored_window(ctx);
+    }
+
+    /// Puts back the window mode fullscreen lyrics left behind when the app
+    /// closed in them, once the window has said whether eframe restored it
+    /// full screen. Yodie Land: this used to run only in `attach`, before
+    /// the window had reported anything, so a full screen restored on
+    /// Windows was never undone and left the window stuck in it.
+    fn settle_restored_window(&mut self, ctx: &egui::Context) {
+        self.keep_leaving_restored_full_screen(ctx);
+        let Some(until) = self.window_mode_watch else {
+            return;
+        };
+        if self.lyrics_fullscreen.is_some() || self.lyrics_fullscreen_restoring.is_some() {
+            return;
+        }
+        if std::time::Instant::now() >= until {
+            // Nothing restored full screen: what lyrics left is moot.
+            self.window_mode_watch = None;
+            self.session_lyrics_fullscreen_from = None;
+            return;
+        }
+        if ctx.input(|input| input.viewport().fullscreen) != Some(true) {
+            ctx.request_repaint_after(Duration::from_millis(100));
+            return;
+        }
+        self.window_mode_watch = None;
+        log::info!(
+            "window restored full screen, lyrics left: {:?}",
+            self.session_lyrics_fullscreen_from
+        );
+        let lyrics_left = self
+            .session_lyrics_fullscreen_from
+            .take()
+            .or_else(|| STARTS_WINDOWED.then(crate::settings::WindowMode::default));
+        if let Some(mode) = lyrics_left {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(mode.fullscreen));
             if mode.maximized {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
             }
+            if !mode.fullscreen {
+                self.leaving_restored_full_screen = LEAVE_FULL_SCREEN_TRIES;
+            }
         }
+    }
+
+    /// Yodie Land: eframe makes the window full screen while it is still
+    /// hidden, and Windows can ignore the first request to leave it. Asks
+    /// again each frame until the window reports it has left.
+    fn keep_leaving_restored_full_screen(&mut self, ctx: &egui::Context) {
+        if self.leaving_restored_full_screen == 0 {
+            return;
+        }
+        if self.lyrics_fullscreen.is_some()
+            || ctx.input(|input| input.viewport().fullscreen) != Some(true)
+        {
+            self.leaving_restored_full_screen = 0;
+            return;
+        }
+        self.leaving_restored_full_screen -= 1;
+        if self.leaving_restored_full_screen == 0 {
+            log::warn!("the window stayed full screen after asking to leave it");
+            return;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        ctx.request_repaint();
     }
 
     /// The textures of the skin and its pane belong to the last window.
@@ -2080,6 +2228,20 @@ impl App {
         }
     }
 
+    /// Yodie Land: whether the DJ is talking on the playing device.
+    pub fn dj_talking(&self) -> bool {
+        self.remote_fresh().is_some_and(|remote| {
+            remote.state.is_playing
+                && remote.state.currently_playing_type.as_deref()
+                    == Some(crate::soloist::DJ_VOICE)
+        })
+    }
+
+    /// Yodie Land: the song the DJ is introducing, first in the queue.
+    pub fn dj_up_next(&self) -> Option<&PlayableItem> {
+        self.queue.get()?.queue.first()
+    }
+
     fn remote_fresh(&self) -> Option<&RemoteSnapshot> {
         self.remote
             .as_ref()
@@ -2100,7 +2262,18 @@ impl App {
 
     /// Where playback commands go: this computer's player or a remote device.
     pub fn target(&self) -> Target {
-        if self.local_ready && self.local.is_active() {
+        // Yodie Land: with Soloist chosen, the built-in player is the
+        // target only while the local files are lent to it: from their
+        // Load, before it reports playing, until a Spotify song plays.
+        let soloist_chosen = self.settings.soloist_enabled
+            && self.soloist_device_id.is_some()
+            && self.selected_device == self.soloist_device_id;
+        let local = if soloist_chosen {
+            self.local_files_on_built_in
+        } else {
+            self.local.is_active()
+        };
+        if self.local_ready && local {
             return Target::Local;
         }
         if let Some(selected) = &self.selected_device
@@ -2139,6 +2312,11 @@ impl App {
         crate::soloist::quality::Prefs {
             quality: self.settings.soloist_quality,
             normalize: self.settings.soloist_normalize,
+            // Yodie Land: crossfade, when it is on.
+            crossfade_seconds: self
+                .settings
+                .soloist_crossfade
+                .then_some(self.settings.soloist_crossfade_seconds),
         }
     }
 
@@ -4008,6 +4186,9 @@ impl App {
     fn reset_data(&mut self) {
         // A held Liked Songs play belongs to the signed-out account.
         self.liked_play_wait = None;
+        // Yodie Land: and a Yodie Mix still gathering.
+        self.yodie_mix = None;
+        self.yodie_mix_songs.clear();
         self.pending_remote_volume = None;
         self.settled_remote_volume = None;
         self.local_transfer_sequence = None;
@@ -8892,6 +9073,7 @@ impl App {
                             .remote
                             .as_ref()
                             .map(|remote| remote.state.shuffle_state);
+                        let was_dj = self.dj_talking();
                         self.remote = state.map(|state| RemoteSnapshot {
                             state,
                             received_at: Instant::now(),
@@ -8951,6 +9133,11 @@ impl App {
                         }
                         if uri != previous_uri {
                             self.on_now_playing_changed();
+                        }
+                        // Yodie Land: the DJ starting to talk, ask which
+                        // song it introduces.
+                        if self.dj_talking() && !was_dj {
+                            self.refresh_queue(true);
                         }
                     }
                     Err(error) => log::debug!("playback state unavailable: {error}"),
@@ -10211,15 +10398,39 @@ impl App {
                     let uris: Vec<String> = tracks.iter().map(|track| track.uri.clone()).collect();
                     self.request_contains(uris);
                 }
+                // Yodie Land: Spotify refuses this app popular songs; only the
+                // built-in connection, off until authorized, can read them.
+                let unauthorized = self.settings.soloist_enabled
+                    && !self.local_ready
+                    && !self.settings.playback_authorized;
+                let locale = self.locale;
                 if let Some(page) = self.artist_pages.get_mut(&id) {
                     if result.is_ok() {
                         page.top_tracks_without_session = false;
                     }
                     page.top_tracks = match result {
                         Ok(tracks) => Loadable::Loaded(tracks),
-                        Err(error) => Loadable::Failed(friendly_api_error(self.locale, &error)),
+                        Err(crate::api::ApiError::Status { status: 403, .. }) if unauthorized => {
+                            Loadable::Failed(
+                                gettext(
+                                    locale,
+                                    "To see popular songs, turn on Spotify access: Settings, Soloist, Authorize.",
+                                )
+                                .into_owned(),
+                            )
+                        }
+                        Err(error) => Loadable::Failed(friendly_api_error(locale, &error)),
                     };
                 }
+            }
+            // Yodie Land: a page of FULCRUM's releases for Yodie Mix.
+            ApiResponse::ArtistAlbums {
+                id,
+                groups,
+                offset,
+                result,
+            } if id == YODIE_MIX_ARTIST && groups == YODIE_MIX_GROUPS => {
+                self.receive_yodie_mix_releases(offset, result);
             }
             ApiResponse::ArtistAlbums {
                 id,
@@ -10324,7 +10535,16 @@ impl App {
                 offset,
                 result,
             } => {
-                self.receive_album_queue(request, offset, result);
+                // Yodie Land: or a release's songs for Yodie Mix.
+                if self
+                    .yodie_mix
+                    .as_ref()
+                    .is_some_and(|mix| mix.pages.contains_key(&request))
+                {
+                    self.receive_yodie_mix_songs(request, result);
+                } else {
+                    self.receive_album_queue(request, offset, result);
+                }
             }
             ApiResponse::Show { id, result } => {
                 if let Ok(show) = &result
@@ -11200,7 +11420,9 @@ impl App {
     /// in one ordered exchange: two independent requests race, and shuffle
     /// sometimes lost.
     fn play_request(&mut self, request: PlayRequest, shuffle_first: bool) {
-        if self.soloist_waiting() && !self.soloist_recovering() {
+        // Yodie Land: local files need no Soloist, so they play meanwhile.
+        let local_files = self.settings.soloist_enabled && plays_only_local_files(&request);
+        if !local_files && self.soloist_waiting() && !self.soloist_recovering() {
             return;
         }
         // Whatever starts now outranks a play-search still in flight.
@@ -11274,7 +11496,11 @@ impl App {
     fn start_play(&mut self, request: PlayRequest, shuffle_first: bool) {
         // Whatever starts now replaces a play still waiting for Liked Songs.
         self.liked_play_wait = None;
-        if self.soloist_waiting() && !self.soloist_recovering() {
+        // Yodie Land: Soloist cannot read this computer's files, so songs
+        // from the local files folder go to the built-in player, and the
+        // next Spotify song goes back to Soloist.
+        let local_files = self.settings.soloist_enabled && plays_only_local_files(&request);
+        if !local_files && self.soloist_waiting() && !self.soloist_recovering() {
             self.clear_play_pending();
             return;
         }
@@ -11354,13 +11580,54 @@ impl App {
             shuffle: shuffle.then_some(true),
             at: Instant::now(),
         });
-        self.queue_start_pending = Some(self.target());
+        // Yodie Land: local files go to the built-in player, or wait for it.
+        let target = if local_files {
+            if !self.local_ready {
+                if self.local_player_coming() {
+                    self.queued_play = Some(request);
+                } else {
+                    self.clear_play_pending();
+                    self.assumed_context = None;
+                    // Yodie Land: never authorized, it will never be ready:
+                    // say where to turn it on.
+                    let message = if self.settings.playback_authorized {
+                        gettext(
+                            self.locale,
+                            "Local files play on this computer's built-in player, which isn't ready. Try again in a moment.",
+                        )
+                    } else {
+                        gettext(
+                            self.locale,
+                            "Local files need Spotify access. Turn it on in Settings, Soloist, Spotify access: Authorize.",
+                        )
+                    };
+                    self.toast(message);
+                }
+                return;
+            }
+            // Lent for the first time: the built-in player starts at the
+            // level the slider showed for Soloist.
+            if !self.local_files_on_built_in
+                && let Some(now) = self.now_playing()
+            {
+                let volume = percent_to_volume(now.volume_percent);
+                self.backend.player(PlayerCommand::Volume(volume));
+            }
+            self.local_files_on_built_in = true;
+            Target::Local
+        } else {
+            if self.settings.soloist_enabled {
+                self.local_files_on_built_in = false;
+            }
+            self.target()
+        };
+        self.queue_start_pending = Some(target.clone());
         // Held for Soloist, never handed to the built-in player meanwhile.
-        if self.soloist_waiting() {
+        if !local_files && self.soloist_waiting() {
             self.queued_play = Some(request);
             return;
         }
-        match self.target() {
+        match target {
             Target::Local if !self.local.connected => {
                 // Hold the request while the local engine reconnects.
                 self.queued_play = Some(request);
@@ -11369,7 +11636,13 @@ impl App {
                 self.queued_play = None;
                 let mut load = local_load(&request, shuffle);
                 load.repeat = Some(self.local_repeat());
-                self.local_list = autoplay_list(&load);
+                // Yodie Land: Spotify's autoplay after local files would
+                // play on the built-in player, not Soloist.
+                self.local_list = if local_files {
+                    None
+                } else {
+                    autoplay_list(&load)
+                };
                 let shuffle_after = shuffle && load.shuffle.is_none() && !load.uris.is_empty();
                 self.backend.player(PlayerCommand::Load(load));
                 if shuffle_after {
@@ -12198,6 +12471,8 @@ impl App {
     }
 
     fn transfer(&mut self, device_id: String) {
+        // Yodie Land: a player picked by hand is no longer lent local files.
+        self.local_files_on_built_in = false;
         if self
             .pending_remote_volume
             .as_ref()
@@ -12238,6 +12513,8 @@ impl App {
     }
 
     fn transfer_remote(&mut self, device_id: String, play: bool) {
+        // Yodie Land: the files are no longer lent once another player takes over.
+        self.local_files_on_built_in = false;
         self.selected_device = Some(device_id.clone());
         self.backend.api(ApiRequest::Transfer { device_id, play });
     }
@@ -12300,6 +12577,179 @@ impl App {
         });
         // Translators: {name} is an album name.
         self.toast(gettext(self.locale, "Loading {name} to queue…").replace("{name}", &label));
+    }
+
+    /// Yodie Land: shuffles FULCRUM's songs and plays them. The first click
+    /// gathers them from his releases; later clicks reuse them.
+    fn play_yodie_mix(&mut self) {
+        if let Some(mix) = &self.yodie_mix {
+            if mix.heard.elapsed() < YODIE_MIX_PATIENCE {
+                self.toast(gettext(self.locale, "Still gathering FULCRUM's songs…"));
+                return;
+            }
+            // Something never answered: start over.
+            self.yodie_mix = None;
+        }
+        if !self.yodie_mix_songs.is_empty() {
+            self.start_yodie_mix();
+            return;
+        }
+        self.yodie_mix = Some(YodieMixGathering {
+            releases_at: Some(0),
+            releases: HashSet::new(),
+            pages: HashMap::new(),
+            songs: Vec::new(),
+            seen: HashSet::new(),
+            missed: 0,
+            heard: Instant::now(),
+        });
+        self.toast(gettext(self.locale, "Gathering FULCRUM's songs…"));
+        self.backend.api(ApiRequest::ArtistAlbums {
+            id: YODIE_MIX_ARTIST.into(),
+            groups: YODIE_MIX_GROUPS.into(),
+            offset: 0,
+        });
+    }
+
+    fn receive_yodie_mix_releases(
+        &mut self,
+        offset: u32,
+        result: crate::api::client::Result<crate::api::models::Page<crate::api::models::Album>>,
+    ) {
+        let Some(mix) = &mut self.yodie_mix else {
+            return;
+        };
+        if mix.releases_at != Some(offset) {
+            return;
+        }
+        mix.heard = Instant::now();
+        let page = match result {
+            Ok(page) => page,
+            Err(error) => {
+                self.yodie_mix = None;
+                self.toast_error(
+                    // Translators: {error} is an error message.
+                    gettext(self.locale, "Couldn't make Yodie Mix: {error}")
+                        .replace("{error}", &friendly_api_error(self.locale, &error)),
+                );
+                return;
+            }
+        };
+        mix.releases_at = page.next_offset();
+        let mut asks = Vec::new();
+        for release in &page.items {
+            if !release.id.is_empty() && mix.releases.insert(release.id.clone()) {
+                asks.push(release.id.clone());
+            }
+        }
+        let next = mix.releases_at;
+        for id in asks {
+            self.ask_yodie_mix_songs(id, 0);
+        }
+        if let Some(offset) = next {
+            self.backend.api(ApiRequest::ArtistAlbums {
+                id: YODIE_MIX_ARTIST.into(),
+                groups: YODIE_MIX_GROUPS.into(),
+                offset,
+            });
+        }
+        self.finish_yodie_mix_when_gathered();
+    }
+
+    fn ask_yodie_mix_songs(&mut self, id: String, offset: u32) {
+        let Some(mix) = &mut self.yodie_mix else {
+            return;
+        };
+        self.album_queue_serial = self.album_queue_serial.wrapping_add(1);
+        let request = self.album_queue_serial;
+        mix.pages.insert(request, (id.clone(), offset));
+        self.backend.api(ApiRequest::AlbumQueueTracks {
+            id,
+            offset,
+            request,
+        });
+    }
+
+    fn receive_yodie_mix_songs(
+        &mut self,
+        request: u64,
+        result: crate::api::client::Result<crate::api::models::Page<Track>>,
+    ) {
+        let Some(mix) = &mut self.yodie_mix else {
+            return;
+        };
+        let Some((id, _)) = mix.pages.remove(&request) else {
+            return;
+        };
+        mix.heard = Instant::now();
+        let mut more = None;
+        match result {
+            Ok(page) => {
+                // Other artists' releases count only for his songs on them.
+                for song in &page.items {
+                    let his = song
+                        .artists
+                        .iter()
+                        .any(|artist| artist.id.as_deref() == Some(YODIE_MIX_ARTIST));
+                    if his
+                        && !song.is_local
+                        && song.is_playable != Some(false)
+                        && song.uri.starts_with("spotify:track:")
+                        && mix.seen.insert(song.uri.clone())
+                    {
+                        mix.songs.push(song.uri.clone());
+                    }
+                }
+                more = page.next_offset();
+            }
+            // One release that will not load leaves the rest of the mix.
+            Err(error) => {
+                mix.missed += 1;
+                log::warn!("Yodie Mix skipped release {id}: {error}");
+            }
+        }
+        if let Some(offset) = more {
+            self.ask_yodie_mix_songs(id, offset);
+        }
+        self.finish_yodie_mix_when_gathered();
+    }
+
+    fn finish_yodie_mix_when_gathered(&mut self) {
+        let gathered = self
+            .yodie_mix
+            .as_ref()
+            .is_some_and(|mix| mix.releases_at.is_none() && mix.pages.is_empty());
+        if !gathered {
+            return;
+        }
+        let Some(mix) = self.yodie_mix.take() else {
+            return;
+        };
+        if mix.songs.is_empty() {
+            self.toast(gettext(self.locale, "No FULCRUM songs found for Yodie Mix."));
+            return;
+        }
+        self.yodie_mix_songs = mix.songs;
+        self.start_yodie_mix();
+        if mix.missed > 0 {
+            // Played, but gathered afresh next time.
+            self.yodie_mix_songs.clear();
+        }
+    }
+
+    fn start_yodie_mix(&mut self) {
+        use rand::seq::SliceRandom;
+        if self.soloist_waiting() && !self.soloist_recovering() {
+            self.toast(gettext(
+                self.locale,
+                "Soloist isn't ready yet. Try Yodie Mix again in a moment.",
+            ));
+            return;
+        }
+        let mut songs = self.yodie_mix_songs.clone();
+        songs.shuffle(&mut rand::rng());
+        let (songs, index) = cap_uris(&songs, 0);
+        self.play_request(PlayRequest::tracks(songs).starting_at_index(index), false);
     }
 
     fn receive_album_queue(
@@ -13254,8 +13704,18 @@ impl App {
                     | Action::PlayFromRow { .. }
                     | Action::ShufflePlay(_)
             );
+        // Yodie Land: local files need no Soloist, so they play meanwhile.
+        let local_files = match &action {
+            Action::PlayUris { uris, .. } => only_local_files(uris),
+            Action::PlayFromRow {
+                context: RowContext::Uris(uris),
+                ..
+            } => only_local_files(uris),
+            _ => false,
+        };
         if self.soloist_waiting()
             && !held
+            && !local_files
             && matches!(
                 &action,
                 Action::PlayContext { .. }
@@ -14210,6 +14670,10 @@ impl App {
             }
             Action::SetLyricsFullscreen(fullscreen) => {
                 if fullscreen && self.lyrics_fullscreen.is_none() {
+                    // Yodie Land: the lyrics now decide the window mode.
+                    self.window_mode_watch = None;
+                    self.leaving_restored_full_screen = 0;
+                    self.session_lyrics_fullscreen_from = None;
                     self.lyrics_fullscreen =
                         Some(self.lyrics_fullscreen_restoring.take().unwrap_or_else(|| {
                             ctx.input(|input| input.viewport().fullscreen.unwrap_or(false))
@@ -14866,6 +15330,7 @@ impl App {
                     self.open_folder(folder);
                 }
             }
+            Action::PlayYodieMix => self.play_yodie_mix(),
             // Yodie Land: the same folder, scanned afresh.
             Action::RescanLocalFiles => {
                 if let Some(folder) = self.settings.local_files_folder() {
@@ -15797,6 +16262,9 @@ impl App {
         } else {
             self.scrolling.apply(ctx);
         }
+        if !self.settings.winamp_window {
+            self.settle_restored_window(ctx);
+        }
         if self.lyrics_fullscreen_restoring.is_some()
             && self.lyrics_fullscreen_restoring == ctx.input(|input| input.viewport().fullscreen)
             && (!self.lyrics_restore_maximized
@@ -16471,6 +16939,17 @@ fn friendly_api_error(locale: Locale, error: &crate::api::ApiError) -> String {
     } else {
         error.to_string()
     }
+}
+
+/// Yodie Land: a plain list of songs, every one from the local files
+/// folder, as the Local files page plays.
+fn plays_only_local_files(request: &PlayRequest) -> bool {
+    request.context_uri.is_none() && only_local_files(&request.uris)
+}
+
+/// Yodie Land: songs that are all from the local files folder.
+fn only_local_files(uris: &[String]) -> bool {
+    !uris.is_empty() && uris.iter().all(|uri| uri.starts_with("spotify:local:"))
 }
 
 /// Whether a play asks for Liked Songs as a context.
@@ -18290,6 +18769,8 @@ mod tests {
     fn choosing_the_custom_title_bar_recreates_only_the_main_window() {
         let mut app = headless_app();
         let ctx = egui::Context::default();
+        // Yodie Land: on by default here, so start from the desktop's bar.
+        app.settings.custom_titlebar = false;
         app.apply(Action::SetCustomTitlebar(true), &ctx);
         assert!(app.settings.custom_titlebar);
         assert!(app.switch_intent, "the main window is replaced");
@@ -20895,6 +21376,56 @@ mod tests {
             assert_eq!(app.session_lyrics_fullscreen_from, None);
             app.backend.shutdown();
         }
+    }
+
+    /// Yodie Land: eframe's window says it is full screen only in its first
+    /// pass, after `attach`. A full screen it restored there is still put
+    /// back, so the window is not left stuck in it.
+    #[test]
+    fn a_full_screen_reported_after_attach_is_still_undone() {
+        use egui::ViewportCommand::{Fullscreen, Maximized};
+        let modes = |output: &egui::FullOutput| -> Vec<egui::ViewportCommand> {
+            output.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .iter()
+                .filter(|command| matches!(command, Fullscreen(_) | Maximized(_)))
+                .cloned()
+                .collect()
+        };
+        let mut app = headless_app();
+        app.window_geometry.size = Some([1024.0, 768.0]);
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(Default::default(), |_ui| app.attach(&ctx));
+        output.textures_delta.clear();
+        assert_eq!(modes(&output), vec![], "nothing is known yet");
+        assert!(app.window_mode_watch.is_some());
+
+        let frame = |app: &mut App, fullscreen: bool| {
+            let mut raw_input = egui::RawInput::default();
+            raw_input
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .fullscreen = Some(fullscreen);
+            let mut output = ctx.run_ui(raw_input, |ui| app.frame_ui(ui));
+            output.textures_delta.clear();
+            modes(&output)
+        };
+        // Windows first reports the window as it was before eframe's restore.
+        assert_eq!(frame(&mut app, false), vec![]);
+        assert!(app.window_mode_watch.is_some(), "still watching");
+        let expected = if STARTS_WINDOWED {
+            vec![Fullscreen(false)]
+        } else {
+            vec![]
+        };
+        assert_eq!(frame(&mut app, true), expected);
+        assert!(app.window_mode_watch.is_none(), "decided once only");
+        // Until the window reports it has left, it is asked again.
+        assert_eq!(frame(&mut app, true), expected);
+        assert_eq!(frame(&mut app, false), vec![]);
+        assert_eq!(frame(&mut app, true), vec![], "a later full screen is left alone");
+        app.backend.shutdown();
     }
 
     /// A save that waits for the disk on the UI thread fails debug builds
@@ -25176,6 +25707,109 @@ mod tests {
         app.bind_soloist_device();
         assert_eq!(app.soloist_device_id.as_deref(), Some("own"));
         (ctx, app)
+    }
+
+    /// Yodie Land: Soloist cannot read this computer's files. Songs from
+    /// the local files folder play on the built-in player beside it, and
+    /// the next Spotify song goes back to Soloist.
+    #[test]
+    fn local_files_play_on_the_built_in_player_beside_soloist() {
+        if !crate::soloist::install::supported() {
+            return;
+        }
+        let (ctx, mut app) = listening_on_soloist("soloist-local-files");
+        app.local_ready = true;
+        app.local_device_id = Some("built-in".into());
+        app.local = LocalState {
+            connected: true,
+            ..Default::default()
+        };
+        app.backend.take_player_commands();
+        app.backend.take_remote_play_requests();
+        assert_eq!(app.target(), Target::Remote(Some("own".into())));
+
+        // #when a song from the Local files page plays
+        let songs = vec![
+            "spotify:local:Artist:Album:One:200".to_string(),
+            "spotify:local:Artist:Album:Two:210".to_string(),
+        ];
+        app.apply(
+            Action::PlayFromRow {
+                context: RowContext::Uris(songs.clone().into()),
+                uri: songs[1].clone(),
+                index: 1,
+            },
+            &ctx,
+        );
+
+        // #then the built-in player loads the list, and Soloist is not asked
+        let loads: Vec<_> = app
+            .backend
+            .take_player_commands()
+            .into_iter()
+            .filter_map(|command| match command {
+                PlayerCommand::Load(spec) => Some(spec),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(loads.len(), 1);
+        assert_eq!(loads[0].uris, songs);
+        assert!(app.backend.take_remote_play_requests().is_empty());
+        // The controls follow it at once, before it reports playing.
+        assert_eq!(app.target(), Target::Local);
+        assert!(app.local_list.is_none(), "no Spotify autoplay after them");
+
+        // #and while it plays, the controls follow the built-in player
+        app.handle_local(LocalState {
+            connected: true,
+            playback: Playback::Playing,
+            track: Some(crate::player::LocalTrack {
+                uri: songs[1].clone(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        assert_eq!(app.target(), Target::Local);
+
+        // #when a Spotify song plays next, it goes back to Soloist
+        app.apply(
+            Action::PlayFromRow {
+                context: RowContext::Uris(vec!["spotify:track:spotify".to_string()].into()),
+                uri: "spotify:track:spotify".into(),
+                index: 0,
+            },
+            &ctx,
+        );
+        assert_eq!(app.target(), Target::Remote(Some("own".into())));
+        assert!(app.targets_own_soloist());
+        assert_eq!(app.backend.take_remote_play_requests().len(), 1);
+        assert!(
+            !app.backend
+                .take_player_commands()
+                .iter()
+                .any(|command| matches!(command, PlayerCommand::Load(_)))
+        );
+
+        // #when Soloist is restarting, local files still play
+        app.on_soloist(crate::soloist::Update::Status(
+            crate::soloist::Status::Starting,
+        ));
+        assert!(app.soloist_waiting());
+        app.apply(
+            Action::PlayFromRow {
+                context: RowContext::Uris(songs.clone().into()),
+                uri: songs[0].clone(),
+                index: 0,
+            },
+            &ctx,
+        );
+        assert!(
+            app.backend
+                .take_player_commands()
+                .iter()
+                .any(|command| matches!(command, PlayerCommand::Load(_)))
+        );
+        app.backend.shutdown();
     }
 
     fn soloist_is_due(app: &mut App, ctx: &egui::Context) {
@@ -30053,6 +30687,109 @@ mod tests {
                 .commands
                 .contains(&egui::ViewportCommand::Fullscreen(false))
         );
+    }
+
+    /// Yodie Land: Yodie Mix gathers FULCRUM's songs from his releases and
+    /// the ones he is on, keeps only his, and plays them shuffled.
+    #[test]
+    fn yodie_mix_plays_fulcrums_songs_shuffled() {
+        use crate::api::models::{Album, ArtistRef, Page};
+        let mut app = headless_app();
+        let ctx = egui::Context::default();
+        app.local_ready = true;
+        app.local = LocalState {
+            connected: true,
+            ..Default::default()
+        };
+        let song = |uri: &str, artist: &str| Track {
+            uri: uri.into(),
+            artists: vec![ArtistRef {
+                id: Some(artist.into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let release = |id: &str| Album {
+            id: id.into(),
+            ..Default::default()
+        };
+
+        // #when Yodie Mix is pressed, his releases are read
+        app.apply(Action::PlayYodieMix, &ctx);
+        assert!(app.yodie_mix.is_some());
+        app.handle_api(ApiResponse::ArtistAlbums {
+            id: YODIE_MIX_ARTIST.into(),
+            groups: YODIE_MIX_GROUPS.into(),
+            offset: 0,
+            result: Ok(Page {
+                items: vec![release("his"), release("feature"), release("his")],
+                ..Default::default()
+            }),
+        });
+        let asked: Vec<(u64, String)> = app
+            .yodie_mix
+            .as_ref()
+            .unwrap()
+            .pages
+            .iter()
+            .map(|(request, (id, _))| (*request, id.clone()))
+            .collect();
+        assert_eq!(asked.len(), 2, "each release is read once");
+
+        // #and each release's songs arrive
+        for (request, id) in asked {
+            let items = if id == "his" {
+                vec![
+                    song("spotify:track:one", YODIE_MIX_ARTIST),
+                    song("spotify:track:two", YODIE_MIX_ARTIST),
+                ]
+            } else {
+                vec![
+                    song("spotify:track:other", "someone-else"),
+                    song("spotify:track:guest", YODIE_MIX_ARTIST),
+                ]
+            };
+            app.handle_api(ApiResponse::AlbumQueueTracks {
+                offset: 0,
+                request,
+                result: Ok(Page {
+                    items,
+                    ..Default::default()
+                }),
+            });
+        }
+
+        // #then only his songs play, in some order
+        assert!(app.yodie_mix.is_none(), "gathering is over");
+        let loads: Vec<_> = app
+            .backend
+            .take_player_commands()
+            .into_iter()
+            .filter_map(|command| match command {
+                PlayerCommand::Load(spec) => Some(spec),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(loads.len(), 1);
+        let mut played = loads[0].uris.clone();
+        played.sort();
+        assert_eq!(
+            played,
+            ["spotify:track:guest", "spotify:track:one", "spotify:track:two"]
+        );
+
+        // #and the next press plays them again without reading anything
+        app.apply(Action::PlayYodieMix, &ctx);
+        assert!(app.yodie_mix.is_none());
+        assert_eq!(
+            app.backend
+                .take_player_commands()
+                .iter()
+                .filter(|command| matches!(command, PlayerCommand::Load(_)))
+                .count(),
+            1
+        );
+        app.backend.shutdown();
     }
 
     fn headless_app() -> App {

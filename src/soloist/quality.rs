@@ -6,19 +6,25 @@ pub const LEVELS: [u8; 4] = [2, 3, 4, 5];
 pub struct Prefs {
     pub quality: Option<u8>,
     pub normalize: bool,
+    /// Yodie Land: how many seconds songs overlap, or `None` for no crossfade.
+    pub crossfade_seconds: Option<u8>,
 }
+
+/// Yodie Land: the crossfade lengths Spotify offers, in seconds.
+pub const CROSSFADE_SECONDS: std::ops::RangeInclusive<u8> = 1..=12;
 
 impl Default for Prefs {
     fn default() -> Self {
         Self {
             quality: None,
             normalize: true,
+            crossfade_seconds: None,
         }
     }
 }
 
 impl Prefs {
-    fn entries(&self) -> [(&'static str, Option<String>); 3] {
+    fn entries(&self) -> [(&'static str, Option<String>); 6] {
         let quality = self
             .quality
             .filter(|level| LEVELS.contains(level))
@@ -27,6 +33,21 @@ impl Prefs {
             ("audio.play_bitrate_enumeration", quality.clone()),
             ("audio.play_bitrate_non_metered_enumeration", quality),
             ("audio.normalize_v2", Some(self.normalize.to_string())),
+            // Yodie Land: Soloist keeps crossfade in its newer playback
+            // settings and reads these keys only while it has not moved them
+            // there, so the moved flag is cleared each time to hand them over.
+            (
+                "audio.crossfade_v2",
+                Some(self.crossfade_seconds.is_some().to_string()),
+            ),
+            (
+                "audio.crossfade.time_v2",
+                self.crossfade_seconds.map(|seconds| {
+                    let seconds = seconds.clamp(*CROSSFADE_SECONDS.start(), *CROSSFADE_SECONDS.end());
+                    (u32::from(seconds) * 1000).to_string()
+                }),
+            ),
+            ("audio.crossfade_migrated_to_ps", Some("false".to_owned())),
         ]
     }
 }
@@ -259,6 +280,7 @@ mod tests {
         let lossless = Prefs {
             quality: Some(5),
             normalize: false,
+            crossfade_seconds: None,
         };
         let written = with_prefs(text, &lossless);
         assert!(written.starts_with("app.locale=\"en\"\naudio.gapless_migrated_to_ps=true\n"));
@@ -269,5 +291,31 @@ mod tests {
         let default = with_prefs(&written, &Prefs::default());
         assert!(!default.contains("play_bitrate"));
         assert!(default.contains("audio.normalize_v2=true\n"));
+    }
+
+    /// Yodie Land: crossfade is written in milliseconds, and the flag that
+    /// says Soloist already moved it to its playback settings is cleared, so
+    /// Soloist takes the value from here.
+    #[test]
+    fn crossfade_is_handed_to_soloist_in_milliseconds() {
+        let text = "audio.crossfade_migrated_to_ps=true\naudio.crossfade_v2=false\n";
+        let fading = Prefs {
+            crossfade_seconds: Some(6),
+            ..Prefs::default()
+        };
+        let written = with_prefs(text, &fading);
+        assert!(written.contains("audio.crossfade_v2=true\n"));
+        assert!(written.contains("audio.crossfade.time_v2=6000\n"));
+        assert!(written.contains("audio.crossfade_migrated_to_ps=false\n"));
+        assert!(!written.contains("migrated_to_ps=true"));
+        assert_eq!(with_prefs(&written, &fading), written);
+        let off = with_prefs(&written, &Prefs::default());
+        assert!(off.contains("audio.crossfade_v2=false\n"));
+        assert!(!off.contains("crossfade.time_v2"));
+        let long = Prefs {
+            crossfade_seconds: Some(40),
+            ..Prefs::default()
+        };
+        assert!(with_prefs("", &long).contains("audio.crossfade.time_v2=12000\n"));
     }
 }

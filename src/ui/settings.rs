@@ -221,7 +221,7 @@ fn slider_value_style(style: &mut egui::Style, palette: &Palette) {
 /// A settings slider with its value box beside it, where egui's own slider
 /// would put it. The two are drawn apart so each keeps its own rounding;
 /// `slider` and `value` set up each part for `number` over `range`.
-fn setting_slider<N: egui::emath::Numeric>(
+pub(super) fn setting_slider<N: egui::emath::Numeric>(
     ui: &mut egui::Ui,
     palette: &Palette,
     number: &mut N,
@@ -848,7 +848,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         .when(!cfg!(target_os = "macos")),
         RowText::new(start_with_computer.clone(), start_detail).when(start_available),
     ];
-    for index in [0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 12] {
+    // Yodie Land: Local files (12) stays under Soloist too. Its songs
+    // play on the built-in player, which keeps running beside Soloist.
+    for index in [0, 1, 2, 3, 4, 5, 7, 8, 9, 10] {
         playback_rows[index].available &= built_in;
     }
     if section_matches(&needle, &playback, &playback_rows) {
@@ -1333,6 +1335,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     ];
     for index in [8, 9, 10] {
         appearance_rows[index].available &= visualizers;
+    }
+    // Yodie Land: the app's only look, so the theme pickers are hidden.
+    for index in [0, 11, 12] {
+        appearance_rows[index].available = false;
     }
     if section_matches(&needle, &appearance, &appearance_rows) {
         any_visible = true;

@@ -822,9 +822,11 @@ const STATUS: usize = 1;
 const VERSION: usize = 2;
 const QUALITY: usize = 3;
 const NORMALIZE: usize = 4;
-const ACCESS: usize = 5;
-const TURN_OFF: usize = 6;
-const ROWS: usize = 7;
+// Yodie Land: the crossfade row.
+const CROSSFADE: usize = 5;
+const ACCESS: usize = 6;
+const TURN_OFF: usize = 7;
+const ROWS: usize = 8;
 
 /// What the Settings section's rows say, for drawing and for searching.
 pub(super) fn rows(app: &App) -> [RowText<'static>; ROWS] {
@@ -862,6 +864,14 @@ pub(super) fn rows(app: &App) -> [RowText<'static>; ROWS] {
             gettext(
                 locale,
                 "Keep songs at a similar loudness. Off plays each one as it was mastered.",
+            ),
+        )
+        .when(enabled),
+        RowText::new(
+            gettext(locale, "Crossfade"),
+            gettext(
+                locale,
+                "Blend the end of each song into the next. Soloist restarts to apply a change.",
             ),
         )
         .when(enabled),
@@ -975,6 +985,9 @@ pub(super) fn settings(
             app.actions.push(Action::SettingsChanged);
         }
     });
+    filtered_row(ui, &palette, needle, section, &rows[CROSSFADE], |ui| {
+        crossfade_control(app, ui);
+    });
     filtered_row(ui, &palette, needle, section, &rows[ACCESS], |ui| {
         super::settings::spotify_access_control(app, ui);
     });
@@ -995,6 +1008,40 @@ pub(super) fn settings(
             app.actions.push(Action::OpenUrl(GUIDE_URL.into()));
         }
         ui.add_space(10.0);
+    }
+}
+
+/// Yodie Land: the crossfade switch, and while it is on, how many seconds
+/// the songs overlap. Soloist restarts once the changes settle.
+fn crossfade_control(app: &mut App, ui: &mut egui::Ui) {
+    let palette = app.palette;
+    let locale = app.locale;
+    let range = crate::soloist::quality::CROSSFADE_SECONDS;
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        if app.settings.soloist_crossfade {
+            let seconds = &mut app.settings.soloist_crossfade_seconds;
+            *seconds = (*seconds).clamp(*range.start(), *range.end());
+            let suffix = format!(" {}", gettext(locale, "s"));
+            let response = super::settings::setting_slider(
+                ui,
+                &palette,
+                seconds,
+                range.clone(),
+                |slider| slider.step_by(1.0),
+                |value| value.speed(0.1).suffix(suffix),
+            );
+            // Soloist restarts once the slider is let go, not while a
+            // drag rests, which would cut the music mid-drag.
+            changed |= response.drag_stopped() || (response.changed() && !response.dragged());
+        }
+        let name = gettext(locale, "Crossfade");
+        changed |= super::widgets::switch(ui, &palette, &name, &mut app.settings.soloist_crossfade)
+            .changed();
+    });
+    if changed {
+        app.soloist_prefs_changed = Some(std::time::Instant::now());
+        app.actions.push(Action::SettingsChanged);
     }
 }
 

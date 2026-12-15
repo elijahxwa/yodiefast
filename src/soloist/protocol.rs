@@ -430,6 +430,23 @@ fn item(entity: &Value) -> Option<PlayableItem> {
         _ => None,
     }
 }
+/// Yodie Land: the kind given to the DJ's voice in a playback state.
+pub const DJ_VOICE: &str = "dj";
+
+/// Yodie Land: whether `item` is the DJ talking. Soloist names its voice
+/// clips as media by "DJ X" (or under a parent named "DJ"), not as songs.
+fn dj_voice(item: &Value) -> bool {
+    let decorations = &item["decorations"];
+    item["uri"]
+        .as_str()
+        .is_some_and(|uri| uri.starts_with("spotify:media:"))
+        && (decorations["creators"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|creator| name(&creator["entity"]) == "DJ X")
+            || name(&decorations["parent"]["entity"]) == "DJ")
+}
 fn playback(state: &Value, mut device: Device, delay_ms: u32) -> Result<PlaybackState> {
     let active = state["is_active"]
         .as_bool()
@@ -471,6 +488,7 @@ fn playback(state: &Value, mut device: Device, delay_ms: u32) -> Result<Playback
             }),
         repeat_state: state["options"]["repeat"].as_str().unwrap_or("off").into(),
         shuffle_state: state["options"]["shuffle"].as_bool().unwrap_or(false),
+        currently_playing_type: dj_voice(&state["item"]).then(|| DJ_VOICE.into()),
         ..Default::default()
     })
 }
@@ -478,6 +496,17 @@ fn playback(state: &Value, mut device: Device, delay_ms: u32) -> Result<Playback
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Yodie Land: the DJ's voice, as Soloist reported it, is told apart
+    /// from songs.
+    #[test]
+    fn the_djs_voice_is_told_apart_from_songs() {
+        let voice = json!({"uri":"spotify:media:7hPJ","entity_type":"unknown","decorations":{"creators":[{"entity":{"decorations":{"identity":{"name":"DJ X"}},"entity_type":"artist"}}],"identity":{"name":"Up next"},"parent":{"entity":{"decorations":{"identity":{"name":"DJ"}}}}}});
+        let song = json!({"uri":"spotify:track:t","entity_type":"track","decorations":{"creators":[{"entity":{"decorations":{"identity":{"name":"DJ X"}}}}]}});
+        assert!(dj_voice(&voice));
+        assert!(!dj_voice(&song));
+        assert!(!dj_voice(&Value::Null));
+    }
     /// A moving position is ahead of what is heard by our queue's delay.
     #[test]
     fn a_playing_position_is_held_back_by_the_route_s_delay() {

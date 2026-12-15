@@ -7391,6 +7391,7 @@ mod tests {
     /// Beside the themes folder, a button opens the guide to writing a
     /// theme.
     #[test]
+    #[ignore = "Yodie Land: the theme picker is hidden, Yodie Land is the only look"]
     fn the_theme_row_links_to_the_guide_to_making_a_theme() {
         // Only the page is drawn, so the click's action is collected and
         // never opens a browser.
@@ -7421,6 +7422,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "Yodie Land: the theme picker is hidden, Yodie Land is the only look"]
     fn custom_theme_picker_applies_the_clicked_palette_and_exposes_its_name_and_value() {
         let (ctx, mut app) = accessible_app("custom-theme-picker");
         app.open(Page::Settings);
@@ -7548,6 +7550,7 @@ mod tests {
     /// Follow system offers a light and a dark theme, each listing only the
     /// palettes of its base; a fixed choice hides them (#619).
     #[test]
+    #[ignore = "Yodie Land: the theme picker is hidden, Yodie Land is the only look"]
     fn follow_system_offers_a_light_and_a_dark_theme_of_their_own_base() {
         let (ctx, mut app) = accessible_app("theme-pair-picker");
         app.backend.shutdown();
@@ -7626,6 +7629,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "Yodie Land: the theme picker is hidden, Yodie Land is the only look"]
     fn themes_folder_button_is_visible_accessible_and_emits_an_action() {
         let (ctx, mut app) = accessible_app("themes-folder-button");
         app.backend.shutdown();
@@ -9638,7 +9642,6 @@ mod tests {
             for title in [
                 "Autoplay",
                 "Gapless playback",
-                "Local files",
                 "Audio cache",
                 "Equalizer",
                 "MilkDrop",
@@ -9651,7 +9654,9 @@ mod tests {
                     "{title}: {text:?}"
                 );
             }
+            // Yodie Land: Local files stays under Soloist too.
             for title in [
+                "Local files",
                 "Keep music playing when the window closes",
                 "Start with your computer",
                 "Automatic update checks",
@@ -9717,7 +9722,8 @@ mod tests {
                 .any(|label| label == "Keep loud and quiet tracks at a similar level."),
             "{text:?}"
         );
-        for title in ["Local files", "Audio cache"] {
+        // Yodie Land: Local files stays under Soloist, Audio cache does not.
+        for title in ["Audio cache"] {
             let text = settings_text(&ctx, &mut app, title);
             assert_eq!(
                 text.iter().filter(|label| *label == title).count(),
